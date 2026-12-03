@@ -1,0 +1,17 @@
+# 러너 배정 확인용 (몇 초짜리)
+name: probe
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: |
+          uname -a
+          if command -v xcodebuild >/dev/null; then xcodebuild -version; ls /Applications | grep -i xcode || true; fi
