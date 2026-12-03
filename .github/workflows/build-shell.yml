@@ -1,0 +1,111 @@
+# S2Arm iOS 셸 빌드 (개인용).
+# 업스트림 jhaizhou-ops/S2Arm 을 지정한 태그로 받아 patches/*.patch 를 얹고 pack/shell_build.sh 로 셸을 만든다.
+# 결과: 셸 폴더(root/ + manifest.json)를 아티팩트로 올리고, shellId / chain 을 원본 기대값과 비교해 요약에 적는다.
+name: build-shell
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 업스트림 태그 또는 커밋
+        default: v0.6.13
+      expect_shell_id:
+        description: 원본 셸의 shellId (패치 없을 때 같아야 함, 비우면 비교 안 함)
+        default: 62356334c0b42110
+      expect_chain:
+        description: 원본 셸의 chain
+        default: 0be3f28548fd
+      xcode:
+        description: Xcode 경로 (원본은 27.1)
+        default: /Applications/Xcode_27.1.app
+permissions:
+  contents: read
+jobs:
+  shell:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: 우리 저장소 (패치)
+        uses: actions/checkout@v4
+        with:
+          path: ours
+          persist-credentials: false
+      - name: 업스트림 받기
+        run: |
+          git init -q s2
+          cd s2
+          git remote add origin https://github.com/jhaizhou-ops/S2Arm.git
+          git fetch -q --depth 1 origin "${{ inputs.ref }}"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='업스트림 %H %s'
+      - name: 패치 얹기
+        run: |
+          cd s2
+          shopt -s nullglob
+          p=(../ours/patches/*.patch)
+          if [ ${#p[@]} -eq 0 ]; then echo "패치 없음 (원본 그대로)"; exit 0; fi
+          for f in "${p[@]}"; do echo "적용: $f"; git apply --whitespace=nowarn "$f"; done
+          git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -q -m "our patches"
+          git log -1 --stat
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: s2/compat/tree/global.json
+      - name: 도구 (bash 5, GNU make, Python 패키지)
+        run: |
+          brew install bash make
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$pythonLocation/bin" >> "$GITHUB_PATH"
+          python3 -m pip install -r s2/tools/rewriter-requirements.txt
+      - name: Xcode 선택과 Metal 툴체인
+        run: |
+          sudo xcode-select -s "${{ inputs.xcode }}"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "Metal 툴체인 받기"
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun --sdk iphoneos metal --version
+          echo "S2A_DEVELOPER_DIR=${{ inputs.xcode }}/Contents/Developer" >> "$GITHUB_ENV"
+      - name: 고정 의존성 준비
+        run: |
+          cd s2
+          python3 runtime/rewriter/prepare_deps.py build/rewriter-deps
+          bash compat/fetch_base.sh || echo "compat 기준선 실패 (셸에 필요 없으면 무시)"
+      - name: 셸 빌드
+        run: |
+          cd s2
+          bash pack/shell_build.sh "$RUNNER_TEMP/shell"
+      - name: 빌드 로그 (실패 시)
+        if: failure()
+        run: |
+          find "${TMPDIR:-/tmp}" -maxdepth 2 -name make.log -print -exec tail -n 80 {} \; 2>/dev/null || true
+      - name: 결과 비교
+        run: |
+          python3 - "$RUNNER_TEMP/shell/manifest.json" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, sys
+          m = json.load(open(sys.argv[1]))
+          d = m.get("details", {})
+          want = {"shellId": os.environ["W_ID"], "chain": os.environ["W_CHAIN"]}
+          print("| 항목 | 빌드 결과 | 원본 | 같음 |\n|---|---|---|---|")
+          for k in ("shellId", "chain", "iosSdk", "iosMin", "sourceCommit"):
+              w = want.get(k, "")
+              print(f"| {k} | {d.get(k, '')} | {w} | {'' if not w else ('예' if d.get(k) == w else '아니오')} |")
+          PY
+        env:
+          W_ID: ${{ inputs.expect_shell_id }}
+          W_CHAIN: ${{ inputs.expect_chain }}
+      - name: 셸 묶기
+        run: |
+          cd "$RUNNER_TEMP"
+          ditto -c -k --keepParent shell shell.zip
+          ls -la shell.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s2arm-shell-${{ inputs.ref }}
+          path: ${{ runner.temp }}/shell.zip
+          retention-days: 14
