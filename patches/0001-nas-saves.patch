@@ -712,10 +712,10 @@ index 0000000..8504bc7
 +}
 diff --git a/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
 new file mode 100644
-index 0000000..50c4a86
+index 0000000..903c663
 --- /dev/null
 +++ b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,342 @@
 +// NAS (WebDAV, SwitchDuo 형식) 세이브 동기화 단위 테스트: 메모리 NAS + 가짜 존재 작업
 +import Foundation
 +import Testing
@@ -838,10 +838,13 @@ index 0000000..50c4a86
 +                #expect(Set(files.map { $0["path"] as! String }) == Set(a.payload.keys))
 +                for f in files { #expect(sha256Hex(a.payload[f["path"] as! String]!) == f["sha256"] as! String) }
 +                #expect(a.payload["bis/user/save/\(Self.sid)/ExtraData0"] != nil)   // 틀의 나머지는 그대로
-+                self.lock.lock(); defer { self.lock.unlock() }
-+                self.restores += 1
-+                if a.entry("account") != nil { self.account = a.tree(saveId: Self.sid) }
-+                if a.entry("device") != nil { self.device = a.tree(saveId: Self.dsid) }
++                let newAccount = a.entry("account") != nil ? a.tree(saveId: Self.sid) : nil
++                let newDevice = a.entry("device") != nil ? a.tree(saveId: Self.dsid) : nil
++                self.lock.withLock {
++                    self.restores += 1
++                    if let newAccount { self.account = newAccount }
++                    if let newDevice { self.device = newDevice }
++                }
 +                let one = SaveTree(files: Dictionary(uniqueKeysWithValues: a.payload.filter { $0.key.hasPrefix("bis/user/save/\(Self.sid)/1/") }
 +                    .map { (String($0.key.dropFirst("bis/user/save/\(Self.sid)/1/".count)), $0.value) }), dirs: [])
 +                #expect(one.files == self.account?.files)
