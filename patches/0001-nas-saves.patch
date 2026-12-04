@@ -1,0 +1,1416 @@
+diff --git a/ios/app.m b/ios/app.m
+index 02698a1..0d84bc6 100644
+--- a/ios/app.m
++++ b/ios/app.m
+@@ -53,6 +53,8 @@ void s2a_shell_refresh(void) __attribute__((weak_import));
+ void *s2a_shell_cloud_sync_vc(const char *game_id, void (*done)(void *ctx), void *ctx) __attribute__((weak_import));
+ // 弱链接[ios]：s2a_shell_cloud_upload_background
+ void s2a_shell_cloud_upload_background(const char *game_id) __attribute__((weak_import));
++// 弱链接[ios]：s2a_shell_cloud_upload_before_quit（개인용 패치: 게임 전환으로 끝낼 때 세이브 올리기）
++int s2a_shell_cloud_upload_before_quit(const char *game_id, void (*done)(void *ctx), void *ctx) __attribute__((weak_import));
+ void s2a_boot_rebase(const char *why);   // boot.c：起局计时起点改为此刻（多款容器点 Play；不进 native.h——它在抽取阶段键里，改它冷全库）
+ const char *s2a_host_pre_ui_checks(void);   // host_main.c：起 UIKit 前读游戏相关值的检查（多款容器在选游戏之后调）
+ #include <stdatomic.h>
+@@ -111,6 +113,12 @@ static void settings_restart_result(int result, const char *detail, void *contex
+     NSString *error = result ? (detail && s2a_l10n_zh() ? [NSString stringWithUTF8String:detail] : S2AL(@"app.restart.failed")) : nil;
+     dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+ }
++// 개인용 패치: 세이브를 올린 뒤(또는 올릴 곳이 없으면 바로) 원래대로 닫기
++static void switch_game_quit(void *ctx) {
++    (void)ctx;
++    void s2a_host_shutdown(const char *why);
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_host_shutdown("切换游戏"); });
++}
+ // 切换游戏（多款容器）：一个进程只跑一款，换游戏 = 照退出流程收尾（等存档写完）、结束进程，再点开 App 就是游戏库（willConnect 容器分支）。
+ //   确认框同游戏内「存档管理」的退出确认（save_transfer.m s2a_ios_save_present）：先提醒在游戏里存档；收尾放后台队列，主线程不等
+ static void switch_game_present(UIViewController *presenter) {
+@@ -121,8 +129,19 @@ static void switch_game_present(UIViewController *presenter) {
+     [alert addAction:[UIAlertAction actionWithTitle:S2APICK(S2A_DPROMPT_HOME_QUIT_DECLINE) style:UIAlertActionStyleCancel handler:nil]];
+     [alert addAction:[UIAlertAction actionWithTitle:S2APICK(S2A_DPROMPT_SWITCH_GAME_ACCEPT) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *item) {
+         (void)item; LOG("切换游戏：玩家确认，收尾退出，下次打开回到游戏库");
+-        void s2a_host_shutdown(const char *why);
+-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_host_shutdown("切换游戏"); });
++        // 개인용 패치: 닫기 전에 세이브를 NAS(또는 iCloud 폴더)에 올림. 게임 스레드는 멈춰 두고(백그라운드와 같음), 끝나면 그대로 닫음
++        const s2a_launch_ctx *lc = s2a_launch_ctx_get();
++        const char *gid = lc && lc->game_id[0] ? lc->game_id : "";
++        if (s2a_shell_cloud_upload_before_quit) {
++            void s2a_guest_freeze(int on);   // thread.c
++            s2a_guest_freeze(1);
++            UIAlertController *wait = [UIAlertController alertControllerWithTitle:@"세이브 올리는 중" message:@"끝나면 S2Arm 이 닫혀요." preferredStyle:UIAlertControllerStyleAlert];
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
++                UIViewController *top = s2a_top_presenter(presenter); if (top && !top.presentedViewController) [top presentViewController:wait animated:YES completion:nil];
++            });
++            if (s2a_shell_cloud_upload_before_quit(gid, switch_game_quit, NULL)) return;
++        }
++        switch_game_quit(NULL);
+     }]];
+     [presenter presentViewController:alert animated:YES completion:nil];
+ }
+diff --git a/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift b/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift
+new file mode 100644
+index 0000000..8504bc7
+--- /dev/null
++++ b/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift
+@@ -0,0 +1,658 @@
++// NAS (WebDAV) 세이브 동기화: SwitchDuo(안드로이드 nx2android_yyg) 와 같은 형식으로 주고받음 (개인용 패치, serenial84-create/s2arm-shell).
++//   NAS: <주소>/saves/<계정>/<게임 이름>/<yyyyMMdd-HHmmss>-auto-<기기>/<게임 세이브 파일 그대로>  (기기 세이브는 같은 이름 + ".device")
++//   규칙은 SwitchDuo NasSync.sync 와 같음: 이름 앞 날짜-시간이 가장 늦은 폴더가 "NAS 최신". 올릴 때는 .<이름>.part 로 올린 뒤 MOVE.
++//   S2Arm 쪽은 iCloud 동기화와 같은 존재 작업(SaveSyncPorts: export / inspect / restore)만 씀:
++//     올리기 = export 한 .s2asave 에서 bis/user/save/<saveId>/0/ 의 파일을 꺼내 NAS 폴더로
++//     받기   = 지금 이 기기 세이브(export)를 틀로 /0/, /1/ 내용만 NAS 파일로 바꾼 .s2asave 를 만들어 restore
++//   (PC 쪽 scripts/ios_save_bridge.py 가 하던 변환을 앱 안으로 옮긴 것)
++import CryptoKit
++import Foundation
++#if canImport(Compression)
++import Compression
++#endif
++#if canImport(FoundationXML)
++import FoundationXML
++#endif
++#if canImport(FoundationNetworking)
++import FoundationNetworking
++#endif
++
++// MARK: - 동기화 엔진 공통 모양 (iCloud 폴더 엔진과 NAS 엔진을 같은 화면이 씀)
++
++public protocol SaveSyncRunner: Sendable {
++    func sync(choose: @Sendable ([SaveSyncChoice]) async -> SaveSyncChoice?) async throws -> SaveSyncOutcome
++    func uploadIfAhead() async throws -> SaveSyncOutcome?
++}
++extension SaveSyncEngine: SaveSyncRunner {}
++
++public struct NasError: LocalizedError, Equatable, Sendable {
++    public let message: String
++    public init(_ message: String) { self.message = message }
++    public var errorDescription: String? { message }
++}
++
++// MARK: - 설정
++
++public struct NasConfig: Sendable, Equatable {
++    public static let defaultShare = "gamedata"
++    public let url: String
++    public let user: String
++    public let pass: String
++    public init(url: String, user: String, pass: String) {
++        self.url = Self.normalize(url); self.user = user.trimmingCharacters(in: .whitespacesAndNewlines); self.pass = pass
++    }
++    /// SwitchDuo NasSync.normUrl 과 같음: 끝 / 제거, 서버만 있으면 /gamedata 를 붙임 (+ http(s):// 가 없으면 https://)
++    public static func normalize(_ raw: String) -> String {
++        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        while s.hasSuffix("/") { s.removeLast() }
++        if s.isEmpty { return s }
++        let lower = s.lowercased()
++        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") { s = "https://" + s }
++        if let c = URLComponents(string: s), c.host != nil, c.path.isEmpty || c.path == "/" { s += "/" + defaultShare }
++        return s
++    }
++    /// NAS 의 계정 폴더 이름 (saves/<계정>/): 로그인 이름에서 영문·숫자·._@- 만, 나머지는 _ (SwitchDuo Config.account)
++    public var account: String {
++        let a = String(user.unicodeScalars.map { s -> Character in
++            let ok = (s.value < 128) && (CharacterSet.alphanumerics.contains(s) || "._@-".unicodeScalars.contains(s))
++            return ok ? Character(s) : "_"
++        })
++        return a.isEmpty ? "shared" : a
++    }
++    /// 게임 폴더 이름: 영문·숫자·공백·._()- 외에는 _ (SwitchDuo NasSync.gameName)
++    public static func safeName(_ name: String) -> String {
++        String(name.unicodeScalars.map { s -> Character in
++            let ok = (s.value < 128) && (CharacterSet.alphanumerics.contains(s) || " ._()-".unicodeScalars.contains(s))
++            return ok ? Character(s) : "_"
++        }).trimmingCharacters(in: .whitespaces)
++    }
++    /// SwitchDuo games/index.json 에서 이 타이틀의 이름 (NAS 게임 폴더 이름과 같은 규칙으로 다듬은 것)
++    public static func gameName(index: Data, titleID: String) -> String? {
++        guard let root = try? JSONSerialization.jsonObject(with: index) as? [String: Any], let games = root["games"] as? [[String: Any]] else { return nil }
++        for g in games where (g["title_id"] as? String)?.uppercased() == titleID.uppercased() {
++            if let n = g["name"] as? String { let s = safeName(n); if !s.isEmpty { return s } }
++        }
++        return nil
++    }
++}
++
++// MARK: - WebDAV
++
++/// NAS 에 하는 일 (경로 = 주소 아래 폴더/파일 이름들). 테스트는 메모리판으로 바꿔 끼움
++public protocol NasDav: Sendable {
++    /// 폴더 안 항목: 이름 → 폴더인지. 폴더가 없으면 nil
++    func list(_ path: [String]) async throws -> [String: Bool]?
++    /// 파일 내용. 없으면 nil
++    func get(_ path: [String]) async throws -> Data?
++    func put(_ path: [String], _ data: Data) async throws
++    /// 폴더 만들기 (이미 있으면 그대로)
++    func mkcol(_ path: [String]) async throws
++    /// 이름 바꾸기 (대상이 있으면 실패)
++    func move(_ from: [String], to: [String]) async throws
++    /// 지우기 (실패해도 그만)
++    func delete(_ path: [String]) async
++}
++
++public final class WebDAVClient: NasDav {
++    let config: NasConfig
++    let session: URLSession
++    public init(config: NasConfig) {
++        self.config = config
++        let c = URLSessionConfiguration.ephemeral
++        c.timeoutIntervalForRequest = 30; c.timeoutIntervalForResource = 600
++        c.requestCachePolicy = .reloadIgnoringLocalCacheData; c.httpShouldSetCookies = false; c.urlCache = nil
++        session = URLSession(configuration: c)
++    }
++
++    static let segmentAllowed: CharacterSet = {
++        var s = CharacterSet(); s.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"); return s
++    }()
++    static func seg(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? s }
++    func url(_ path: [String], dir: Bool = false) throws -> URL {
++        let text = config.url + path.map { "/" + Self.seg($0) }.joined() + (dir ? "/" : "")
++        guard let u = URL(string: text), u.host != nil else { throw NasError("NAS 주소가 올바르지 않아요: \(config.url)") }
++        return u
++    }
++
++    static func why(_ code: Int) -> String {
++        switch code {
++        case 401: "아이디나 비밀번호가 맞지 않아요 (401)"
++        case 403: "그 폴더에 권한이 없어요 (403)"
++        case 404: "그 경로가 없어요 (404)"
++        case 507: "NAS 저장 공간이 부족해요 (507)"
++        default: "NAS 응답 \(code)"
++        }
++    }
++
++    func request(_ method: String, _ url: URL, headers: [String: String] = [:], body: Data? = nil) async throws -> (Int, Data) {
++        var r = URLRequest(url: url)
++        r.httpMethod = method
++        if !config.user.isEmpty {
++            r.setValue("Basic " + Data("\(config.user):\(config.pass)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
++        }
++        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
++        r.httpBody = body
++        do {
++            let (data, resp) = try await session.data(for: r)
++            return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
++        } catch let e as URLError where e.code == .cancelled {
++            throw CancellationError()
++        } catch let e as URLError {
++            throw NasError("NAS 에 연결할 수 없어요: \(e.localizedDescription)")
++        }
++    }
++
++    static let propfind = Data(#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#.utf8)
++
++    /// 기본 폴더가 응답하는지: nil = 됨, 아니면 이유
++    public func test() async -> String? {
++        do {
++            let (code, _) = try await request("PROPFIND", try url([], dir: true), headers: ["Depth": "0", "Content-Type": "application/xml"], body: Self.propfind)
++            return code == 207 || code == 200 ? nil : Self.why(code)
++        } catch { return error.localizedDescription }
++    }
++
++    public func list(_ path: [String]) async throws -> [String: Bool]? {
++        let u = try url(path, dir: true)
++        let (code, body) = try await request("PROPFIND", u, headers: ["Depth": "1", "Content-Type": "application/xml"], body: Self.propfind)
++        if code == 404 { return nil }
++        guard code == 207 else { throw NasError(Self.why(code)) }
++        return Self.parseList(body, base: u)
++    }
++
++    /// PROPFIND 207 응답 → 이름 → 폴더인지 (폴더 자신은 뺌)
++    static func parseList(_ body: Data, base: URL) -> [String: Bool] {
++        let p = MultiStatusParser()
++        let x = XMLParser(data: body); x.shouldProcessNamespaces = true; x.delegate = p; _ = x.parse()
++        func clean(_ s: String) -> String { var t = s; while t.hasSuffix("/") { t.removeLast() }; return t }
++        let selfPath = clean(base.path)
++        var out: [String: Bool] = [:]
++        for (href, isDir) in p.items {
++            let h = href.trimmingCharacters(in: .whitespacesAndNewlines)
++            guard let u = URL(string: h, relativeTo: base) ?? URL(string: h.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? h, relativeTo: base) else { continue }
++            let s = clean(u.absoluteURL.path)
++            if s == selfPath || s.isEmpty { continue }
++            guard let name = s.split(separator: "/").last.map(String.init), !name.isEmpty else { continue }
++            out[name] = isDir
++        }
++        return out
++    }
++
++    public func get(_ path: [String]) async throws -> Data? {
++        let (code, body) = try await request("GET", try url(path))
++        if code == 404 { return nil }
++        guard code == 200 else { throw NasError("\(path.last ?? "") 받기 실패: \(Self.why(code))") }
++        return body
++    }
++    public func put(_ path: [String], _ data: Data) async throws {
++        let (code, _) = try await request("PUT", try url(path), headers: ["Content-Type": "application/octet-stream"], body: data)
++        guard [200, 201, 204].contains(code) else { throw NasError("\(path.last ?? "") 올리기 실패: \(Self.why(code))") }
++    }
++    public func mkcol(_ path: [String]) async throws {
++        let (code, _) = try await request("MKCOL", try url(path, dir: true))
++        guard [201, 405, 301].contains(code) else { throw NasError("NAS 폴더를 만들 수 없어요: \(Self.why(code))") }   // 405: 이미 있음
++    }
++    public func move(_ from: [String], to: [String]) async throws {
++        let dest = try url(to, dir: true).absoluteString
++        let (code, _) = try await request("MOVE", try url(from, dir: true), headers: ["Destination": dest, "Overwrite": "F"])
++        guard [201, 204].contains(code) else { throw NasError("NAS 에서 이름 바꾸기 실패: \(Self.why(code))") }
++    }
++    public func delete(_ path: [String]) async {
++        guard let u = try? url(path, dir: true) else { return }
++        _ = try? await request("DELETE", u)
++    }
++}
++
++/// <response><href>…</href> … <resourcetype><collection/></resourcetype></response> 만 읽음
++final class MultiStatusParser: NSObject, XMLParserDelegate {
++    var items: [(String, Bool)] = []
++    private var inResponse = false, inHref = false, isDir = false
++    private var href = ""
++    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
++        let local = name.split(separator: ":").last.map(String.init) ?? name
++        switch local {
++        case "response": inResponse = true; isDir = false; href = ""
++        case "href" where inResponse: inHref = true
++        case "collection" where inResponse: isDir = true
++        default: break
++        }
++    }
++    func parser(_ parser: XMLParser, foundCharacters string: String) { if inHref { href += string } }
++    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
++        let local = name.split(separator: ":").last.map(String.init) ?? name
++        switch local {
++        case "href": inHref = false
++        case "response": if inResponse && !href.isEmpty { items.append((href, isDir)) }; inResponse = false
++        default: break
++        }
++    }
++}
++
++// MARK: - ZIP (.s2asave 읽기 / 쓰기)
++
++enum SaveZip {
++    static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
++        var c = UInt32(i)
++        for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
++        return c
++    }
++    static func crc32(_ data: Data) -> UInt32 {
++        var c: UInt32 = 0xFFFF_FFFF
++        data.withUnsafeBytes { (b: UnsafeRawBufferPointer) in for x in b { c = crcTable[Int((c ^ UInt32(x)) & 0xFF)] ^ (c >> 8) } }
++        return c ^ 0xFFFF_FFFF
++    }
++
++    struct Reader {
++        let b: [UInt8]
++        func u16(_ o: Int) throws -> Int { guard o >= 0, o + 2 <= b.count else { throw bad }; return Int(b[o]) | Int(b[o + 1]) << 8 }
++        func u32(_ o: Int) throws -> Int { guard o >= 0, o + 4 <= b.count else { throw bad }; return (0..<4).reduce(0) { $0 | Int(b[o + $1]) << (8 * $1) } }
++        func u64(_ o: Int) throws -> Int { guard o >= 0, o + 8 <= b.count else { throw bad }; return (0..<8).reduce(0) { $0 | Int(b[o + $1]) << (8 * $1) } }
++        var bad: NasError { NasError("세이브 묶음(.s2asave)을 읽을 수 없어요") }
++    }
++
++    /// 항목 이름 → 내용 (ZIP 순서대로)
++    static func read(_ data: Data) throws -> [(String, Data)] {
++        let r = Reader(b: [UInt8](data))
++        let n = r.b.count
++        var eocd = -1
++        var i = n - 22
++        while i >= max(0, n - 22 - 65535) { if (try? r.u32(i)) == 0x0605_4b50 { eocd = i; break }; i -= 1 }
++        guard eocd >= 0 else { throw r.bad }
++        var count = try r.u16(eocd + 10), cdOffset = try r.u32(eocd + 16)
++        if count == 0xFFFF || cdOffset == 0xFFFF_FFFF, eocd >= 20, try r.u32(eocd - 20) == 0x0706_4b50 {
++            let z = try r.u64(eocd - 20 + 8)
++            guard try r.u32(z) == 0x0606_4b50 else { throw r.bad }
++            count = try r.u64(z + 32); cdOffset = try r.u64(z + 48)
++        }
++        var out: [(String, Data)] = []
++        var p = cdOffset
++        for _ in 0..<count {
++            guard try r.u32(p) == 0x0201_4b50 else { throw r.bad }
++            let method = try r.u16(p + 10), crc = try r.u32(p + 16)
++            var comp = try r.u32(p + 20), size = try r.u32(p + 24)
++            let nameLen = try r.u16(p + 28), extraLen = try r.u16(p + 30), commentLen = try r.u16(p + 32)
++            var local = try r.u32(p + 42)
++            guard p + 46 + nameLen <= n else { throw r.bad }
++            let name = String(decoding: r.b[(p + 46)..<(p + 46 + nameLen)], as: UTF8.self)
++            // ZIP64 추가 필드: 0xFFFFFFFF 인 값만 순서대로 (원래 크기, 압축 크기, 로컬 헤더 위치)
++            var e = p + 46 + nameLen
++            let eEnd = e + extraLen
++            while e + 4 <= eEnd {
++                let id = try r.u16(e), len = try r.u16(e + 2)
++                if id == 0x0001 {
++                    var q = e + 4
++                    if size == 0xFFFF_FFFF { size = try r.u64(q); q += 8 }
++                    if comp == 0xFFFF_FFFF { comp = try r.u64(q); q += 8 }
++                    if local == 0xFFFF_FFFF { local = try r.u64(q) }
++                }
++                e += 4 + len
++            }
++            p = eEnd + commentLen
++            if name.hasSuffix("/") { continue }
++            guard try r.u32(local) == 0x0403_4b50 else { throw r.bad }
++            let start = try local + 30 + r.u16(local + 26) + r.u16(local + 28)
++            guard start >= 0, start + comp <= n else { throw r.bad }
++            let raw = Array(r.b[start..<(start + comp)])
++            let content: Data
++            switch method {
++            case 0: content = Data(raw)
++            case 8: content = try inflate(raw, size: size)
++            default: throw NasError("세이브 묶음에 모르는 압축 방식(\(method))이 있어요")
++            }
++            guard content.count == size, crc32(content) == UInt32(crc) else { throw NasError("세이브 묶음의 \(name) 이 손상됐어요") }
++            out.append((name, content))
++        }
++        return out
++    }
++
++    static func inflate(_ src: [UInt8], size: Int) throws -> Data {
++        if size == 0 { return Data() }
++        #if canImport(Compression)
++        var dst = [UInt8](repeating: 0, count: size)
++        let got = dst.withUnsafeMutableBufferPointer { d in
++            src.withUnsafeBufferPointer { s in compression_decode_buffer(d.baseAddress!, size, s.baseAddress!, s.count, nil, COMPRESSION_ZLIB) }
++        }
++        guard got == size else { throw NasError("세이브 묶음 압축을 풀 수 없어요") }
++        return Data(dst)
++        #else
++        throw NasError("이 플랫폼에서는 압축된 세이브 묶음을 풀 수 없어요")
++        #endif
++    }
++
++    /// 압축 없이(stored) 묶음. .s2asave 규격이 stored 를 허용함 (docs/存档备份_G05.md)
++    static func write(_ entries: [(String, Data)], date: Date = Date()) -> Data {
++        var out = Data(), central = Data()
++        func le16(_ v: Int, _ d: inout Data) { d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF)) }
++        func le32(_ v: UInt32, _ d: inout Data) { for k in 0..<4 { d.append(UInt8((v >> (8 * UInt32(k))) & 0xFF)) } }
++        var cal = Calendar(identifier: .gregorian); cal.timeZone = .current
++        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
++        let dosTime = (c.hour ?? 0) << 11 | (c.minute ?? 0) << 5 | (c.second ?? 0) / 2
++        let dosDate = max(0, (c.year ?? 1980) - 1980) << 9 | (c.month ?? 1) << 5 | (c.day ?? 1)
++        for (name, data) in entries {
++            let nameBytes = Data(name.utf8)
++            let flags = name.unicodeScalars.allSatisfy { $0.value < 128 } ? 0 : 0x0800
++            let crc = crc32(data), offset = UInt32(out.count)
++            le32(0x0403_4b50, &out); le16(20, &out); le16(flags, &out); le16(0, &out); le16(dosTime, &out); le16(dosDate, &out)
++            le32(crc, &out); le32(UInt32(data.count), &out); le32(UInt32(data.count), &out); le16(nameBytes.count, &out); le16(0, &out)
++            out.append(nameBytes); out.append(data)
++            le32(0x0201_4b50, &central); le16(20, &central); le16(20, &central); le16(flags, &central); le16(0, &central)
++            le16(dosTime, &central); le16(dosDate, &central); le32(crc, &central); le32(UInt32(data.count), &central); le32(UInt32(data.count), &central)
++            le16(nameBytes.count, &central); le16(0, &central); le16(0, &central); le16(0, &central); le16(0, &central); le32(0, &central)
++            le32(offset, &central); central.append(nameBytes)
++        }
++        let cdOffset = UInt32(out.count)
++        out.append(central)
++        le32(0x0605_4b50, &out); le16(0, &out); le16(0, &out); le16(entries.count, &out); le16(entries.count, &out)
++        le32(UInt32(central.count), &out); le32(cdOffset, &out); le16(0, &out)
++        return out
++    }
++}
++
++// MARK: - 세이브 묶음 <-> 게임 세이브 파일
++
++func sha256Hex(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
++
++/// 한 세이브 항목(계정 또는 기기)의 게임 파일들: 상대 경로 → 내용, 폴더(빈 폴더 포함) 목록
++public struct SaveTree: Equatable, Sendable {
++    public var files: [String: Data]
++    public var dirs: [String]
++    public init(files: [String: Data], dirs: [String]) { self.files = files; self.dirs = dirs.sorted() }
++    public var bytes: Int { files.values.reduce(0) { $0 + $1.count } }
++    public var contentID: String { saveContentID(files.map { SaveFile(path: $0.key, sha256: sha256Hex($0.value)) }) }
++}
++
++/// .s2asave 하나 (manifest.json + payload/)
++struct SaveArchive {
++    var manifest: [String: Any]
++    var payload: [String: Data]
++
++    init(zip: Data) throws {
++        var m: [String: Any]?, p: [String: Data] = [:]
++        for (name, data) in try SaveZip.read(zip) {
++            if name == "manifest.json" { m = try JSONSerialization.jsonObject(with: data) as? [String: Any] }
++            else if name.hasPrefix("payload/") { p[String(name.dropFirst("payload/".count))] = data }
++        }
++        guard let m else { throw NasError("세이브 묶음에 manifest.json 이 없어요") }
++        manifest = m; payload = p
++    }
++
++    /// (saveId, account|device) — 종류마다 첫 항목
++    var entries: [(saveId: String, type: String)] {
++        ((manifest["saveEntries"] as? [[String: Any]]) ?? []).compactMap { e in
++            guard let id = e["saveId"] as? String, let t = e["type"] as? String else { return nil }
++            return (id, t)
++        }
++    }
++    func entry(_ type: String) -> String? { entries.first { $0.type == type }?.saveId }
++
++    /// bis/user/save/<saveId>/0/ (이미 커밋된 쪽) 의 파일과 폴더
++    func tree(saveId: String) -> SaveTree {
++        let pre = "bis/user/save/\(saveId)/0/"
++        var files: [String: Data] = [:]
++        for (path, data) in payload where path.hasPrefix(pre) { files[String(path.dropFirst(pre.count))] = data }
++        let dirs = ((manifest["directories"] as? [String]) ?? []).filter { $0.hasPrefix(pre) }.map { String($0.dropFirst(pre.count)) }.filter { !$0.isEmpty }
++        return SaveTree(files: files, dirs: dirs)
++    }
++
++    /// 세이브 항목별 /0/, /1/ 내용만 바꾼 새 묶음 (ios_save_bridge.py build_snapshot 과 같음)
++    func replacing(_ replace: [String: SaveTree], now: Date = Date()) throws -> Data {
++        var payload = self.payload
++        var dirs = (manifest["directories"] as? [String]) ?? []
++        for (sid, tree) in replace {
++            for slot in ["0", "1"] {
++                let pre = "bis/user/save/\(sid)/\(slot)/"
++                for k in payload.keys where k.hasPrefix(pre) { payload.removeValue(forKey: k) }
++                dirs.removeAll { $0.hasPrefix(pre) }
++                for (rel, data) in tree.files { payload[pre + rel] = data }
++                for d in tree.dirs { dirs.append(pre + d) }
++                let slotDir = String(pre.dropLast())
++                if !dirs.contains(slotDir) { dirs.append(slotDir) }
++            }
++        }
++        func byUTF8(_ a: String, _ b: String) -> Bool { a.utf8.lexicographicallyPrecedes(b.utf8) }
++        var m = manifest
++        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'+00:00'"
++        m["createdAt"] = f.string(from: now)
++        m["directories"] = Array(Set(dirs)).sorted(by: byUTF8)
++        let paths = payload.keys.sorted(by: byUTF8)
++        m["files"] = paths.map { p -> [String: Any] in ["path": p, "size": payload[p]!.count, "sha256": sha256Hex(payload[p]!)] }
++        let json = try JSONSerialization.data(withJSONObject: m, options: [.sortedKeys, .withoutEscapingSlashes])
++        return SaveZip.write(paths.map { ("payload/" + $0, payload[$0]!) } + [("manifest.json", json)], date: now)
++    }
++}
++
++// MARK: - 엔진
++
++/// 이 기기가 마지막으로 NAS 와 맞춘 상태: 그때의 NAS 폴더 이름과 세이브 내용
++public struct NasBase: Codable, Equatable, Sendable {
++    public var name: String?
++    public var content: String?
++    public init(name: String?, content: String?) { self.name = name; self.content = content }
++}
++
++public final class NasSaveEngine: SaveSyncRunner {
++    let dav: any NasDav
++    let account: String
++    let gameName: @Sendable () async -> String
++    let deviceTag: String
++    let deviceName: String
++    let platform: String?
++    let work: URL
++    let ports: SaveSyncPorts
++    let loadBase: @Sendable () -> String?
++    let storeBase: @Sendable (String) -> Void
++    let now: @Sendable () -> Date
++    let timeZone: TimeZone
++
++    /// deviceTag: NAS 폴더 이름 끝 (<시각>-auto-<deviceTag>), deviceName: 고르기 화면에 쓰는 이 기기 이름
++    public init(dav: any NasDav, account: String, gameName: @escaping @Sendable () async -> String, deviceTag: String, deviceName: String,
++                platform: String? = nil, work: URL, ports: SaveSyncPorts,
++                loadBase: @escaping @Sendable () -> String?, storeBase: @escaping @Sendable (String) -> Void,
++                now: @escaping @Sendable () -> Date = Date.init, timeZone: TimeZone = .current) {
++        self.dav = dav; self.account = account; self.gameName = gameName
++        let tag = NasConfig.safeName(deviceTag).replacingOccurrences(of: " ", with: "")
++        self.deviceTag = tag.isEmpty ? "iOS" : tag
++        self.deviceName = deviceName; self.platform = platform; self.work = work; self.ports = ports
++        self.loadBase = loadBase; self.storeBase = storeBase; self.now = now; self.timeZone = timeZone
++    }
++
++    // ---- 이름 규칙 (SwitchDuo NasSync.stamped / newestOf)
++    static func stamped(_ n: String) -> Bool {
++        let c = Array(n.utf8)
++        guard c.count >= 15, c[8] == UInt8(ascii: "-") else { return false }
++        return (c[0..<8] + c[9..<15]).allSatisfy { $0 >= 48 && $0 <= 57 }
++    }
++    static func newest(_ names: [String]) -> String? {
++        names.filter { !$0.hasPrefix(".") && !$0.hasSuffix(".device") && !$0.contains("before-import") && stamped($0) }.max()
++    }
++    func formatter() -> DateFormatter {
++        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = timeZone; f.dateFormat = "yyyyMMdd-HHmmss"; return f
++    }
++    func stampDate(_ name: String) -> Date? { formatter().date(from: String(name.prefix(15))) }
++    static func label(_ name: String) -> String {
++        if let r = name.range(of: "-auto-") { return String(name[r.upperBound...]) }
++        return name.count > 16 ? String(name.dropFirst(16)) : name
++    }
++
++    func decodeBase() -> NasBase? { loadBase().flatMap { try? JSONDecoder().decode(NasBase.self, from: Data($0.utf8)) } }
++    func store(_ b: NasBase) {
++        let e = JSONEncoder(); e.outputFormatting = [.sortedKeys]
++        storeBase(String(decoding: (try? e.encode(b)) ?? Data(), as: UTF8.self))
++    }
++
++    /// 이 기기 세이브 (계정 / 기기 항목) 와 틀로 쓸 묶음
++    struct Local {
++        var archive: SaveArchive
++        var account: (sid: String, tree: SaveTree)?
++        var device: (sid: String, tree: SaveTree)?
++        var content: String { combinedContent(account?.tree, device?.tree) }
++        var bytes: Int { (account?.tree.bytes ?? 0) + (device?.tree.bytes ?? 0) }
++    }
++    struct Remote {
++        var name: String
++        var account: SaveTree?
++        var device: SaveTree?
++        var content: String { combinedContent(account, device) }
++        var bytes: Int { (account?.bytes ?? 0) + (device?.bytes ?? 0) }
++    }
++
++    func local(scratch: URL) async throws -> Local? {
++        let file = scratch.appendingPathComponent("local.s2asave")
++        guard try await ports.export(file) else { return nil }
++        let archive = try SaveArchive(zip: try Data(contentsOf: file))
++        var l = Local(archive: archive)
++        if let sid = archive.entry("account") { l.account = (sid, archive.tree(saveId: sid)) }
++        if let sid = archive.entry("device") { l.device = (sid, archive.tree(saveId: sid)) }
++        return l.account == nil && l.device == nil ? nil : l
++    }
++
++    func gamePath(_ game: String) -> [String] { ["saves", account, game] }
++
++    func fetchTree(_ path: [String]) async throws -> SaveTree {
++        var files: [String: Data] = [:], dirs: [String] = []
++        var todo: [([String], String)] = [(path, "")]
++        while let (p, rel) = todo.popLast() {
++            guard let items = try await dav.list(p) else { throw NasError("NAS 에서 \(p.last ?? "") 폴더를 찾을 수 없어요") }
++            for (name, isDir) in items.sorted(by: { $0.key < $1.key }) {
++                try Task.checkCancellation()
++                let r = rel.isEmpty ? name : rel + "/" + name
++                if isDir { dirs.append(r); todo.append((p + [name], r)) }
++                else {
++                    guard let d = try await dav.get(p + [name]) else { throw NasError("NAS 에서 \(r) 를 받을 수 없어요") }
++                    files[r] = d
++                }
++            }
++        }
++        return SaveTree(files: files, dirs: dirs)
++    }
++
++    func remote(_ game: String, _ name: String, names: [String: Bool]) async throws -> Remote {
++        var r = Remote(name: name)
++        r.account = try await fetchTree(gamePath(game) + [name])
++        if names[name + ".device"] == true { r.device = try await fetchTree(gamePath(game) + [name + ".device"]) }
++        return r
++    }
++
++    /// NAS 에 새 폴더로 올림: .<이름>.part 에 다 올린 뒤 이름 바꾸기
++    func upload(_ l: Local, game: String, taken: [String: Bool]) async throws -> String {
++        var name = formatter().string(from: now()) + "-auto-" + deviceTag
++        var k = 2
++        while taken[name] != nil { name = formatter().string(from: now()) + "-auto-" + deviceTag + "-\(k)"; k += 1 }
++        let g = gamePath(game)
++        try await dav.mkcol(["saves"]); try await dav.mkcol(["saves", account]); try await dav.mkcol(g)
++        for (suffix, tree) in [("", l.account?.tree), (".device", l.device?.tree)] {
++            guard let tree else { continue }
++            let part = g + ["." + name + suffix + ".part"]
++            await dav.delete(part)
++            try await dav.mkcol(part)
++            var dirs = Set(tree.dirs)
++            for f in tree.files.keys {   // 파일의 상위 폴더도 빠짐없이
++                var parts = f.split(separator: "/").map(String.init)
++                parts.removeLast()
++                while !parts.isEmpty { dirs.insert(parts.joined(separator: "/")); parts.removeLast() }
++            }
++            for d in dirs.sorted() { try await dav.mkcol(part + d.split(separator: "/").map(String.init)) }
++            for (rel, data) in tree.files.sorted(by: { $0.key < $1.key }) {
++                try Task.checkCancellation()
++                try await dav.put(part + rel.split(separator: "/").map(String.init), data)
++            }
++            try await dav.move(part, to: g + [name + suffix])
++        }
++        store(NasBase(name: name, content: l.content))
++        return name
++    }
++
++    /// NAS 세이브로 이 기기 세이브를 바꿈 (이 기기 세이브를 틀로 묶음을 만들어 기존 복원 작업에 넘김)
++    func take(_ r: Remote, local l: Local, scratch: URL) async throws {
++        var replace: [String: SaveTree] = [:]
++        if let a = l.account, let t = r.account { replace[a.sid] = t }
++        if let d = l.device, let t = r.device { replace[d.sid] = t }
++        guard !replace.isEmpty else { throw NasError("NAS 세이브 \(r.name) 에 이 기기와 맞는 세이브 항목이 없어요") }
++        let file = scratch.appendingPathComponent("incoming.s2asave")
++        try l.archive.replacing(replace, now: now()).write(to: file)
++        try Task.checkCancellation()
++        try await ports.restore(file)
++        store(NasBase(name: r.name, content: r.content))
++    }
++
++    func choice(_ r: Remote) -> SaveSyncChoice {
++        let label = Self.label(r.name)
++        return SaveSyncChoice(head: SaveHead(device: "nas", deviceName: label, snapshot: r.name, archiveSha256: "", content: r.content, clock: [:],
++                                             savedAt: stampDate(r.name) ?? now(), bytes: Int64(r.bytes), platform: nil),
++                              deviceName: label, savedAt: stampDate(r.name), bytes: Int64(r.bytes), platform: nil)
++    }
++
++    func scratchDir() throws -> URL {
++        let s = work.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: s, withIntermediateDirectories: true)
++        return s
++    }
++
++    /// 게임 시작 전: SwitchDuo 처럼 "NAS 최신" 하나와 이 기기를 맞춤. 둘 다 바뀌었으면 고르게 함
++    public func sync(choose: @Sendable ([SaveSyncChoice]) async -> SaveSyncChoice?) async throws -> SaveSyncOutcome {
++        let scratch = try scratchDir()
++        defer { try? FileManager.default.removeItem(at: scratch) }
++        let game = await gameName()
++        let l = try await local(scratch: scratch)
++        try Task.checkCancellation()
++        let names = try await dav.list(gamePath(game)) ?? [:]
++        let theirs = Self.newest(names.filter { $0.value }.map(\.key))
++        let base = decodeBase()
++
++        guard let l else {
++            if theirs == nil { return .upToDate }
++            throw NasError("NAS 에 이 게임 세이브(\(theirs!))가 있지만, 이 기기에는 아직 세이브가 없어서 받을 틀이 없어요. 게임을 시작해 한 번 저장하고 종료한 뒤 다시 시작하면 NAS 세이브를 고를 수 있어요.")
++        }
++        let changed = base?.content != l.content
++        let remoteNew: Bool = {
++            guard let theirs else { return false }
++            guard let seen = base?.name else { return true }
++            return theirs > seen
++        }()
++        if !remoteNew {
++            if !changed, let theirs, theirs == base?.name { return .upToDate }
++            _ = try await upload(l, game: game, taken: names)
++            return .uploaded
++        }
++        let r = try await remote(game, theirs!, names: names)
++        try Task.checkCancellation()
++        if r.content == l.content { store(NasBase(name: r.name, content: r.content)); return .upToDate }
++        if base != nil && !changed {
++            try await take(r, local: l, scratch: scratch)
++            return .downloaded(from: Self.label(r.name))
++        }
++        let mine = SaveSyncChoice(head: nil, deviceName: deviceName, savedAt: nil, bytes: Int64(l.bytes), platform: platform)
++        guard let picked = await choose([mine, choice(r)]) else { return .conflictSkipped }
++        try Task.checkCancellation()
++        if picked.isLocal {
++            _ = try await upload(l, game: game, taken: names)
++            return .keptLocal
++        }
++        try await take(r, local: l, scratch: scratch)
++        return .tookRemote(from: Self.label(r.name))
++    }
++
++    /// 게임 중 / 종료 직전: 이 기기 세이브가 바뀌었고 NAS 에 더 새 것이 없을 때만 올림. NAS 가 더 새로우면 nil (다음 시작 때 처리)
++    public func uploadIfAhead() async throws -> SaveSyncOutcome? {
++        let scratch = try scratchDir()
++        defer { try? FileManager.default.removeItem(at: scratch) }
++        let game = await gameName()
++        guard let l = try await local(scratch: scratch) else { return .upToDate }
++        let names = try await dav.list(gamePath(game)) ?? [:]
++        let theirs = Self.newest(names.filter { $0.value }.map(\.key))
++        let base = decodeBase()
++        if let theirs {
++            guard let seen = base?.name, theirs <= seen else { return nil }
++            if theirs == seen && base?.content == l.content { return .upToDate }
++        }
++        _ = try await upload(l, game: game, taken: names)
++        return .uploaded
++    }
++}
++
++func combinedContent(_ account: SaveTree?, _ device: SaveTree?) -> String {
++    var files: [SaveFile] = []
++    if let account { files += account.files.map { SaveFile(path: "a/" + $0.key, sha256: sha256Hex($0.value)) } }
++    if let device { files += device.files.map { SaveFile(path: "d/" + $0.key, sha256: sha256Hex($0.value)) } }
++    return saveContentID(files)
++}
+diff --git a/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
+new file mode 100644
+index 0000000..f2689d0
+--- /dev/null
++++ b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
+@@ -0,0 +1,339 @@
++// NAS (WebDAV, SwitchDuo 형식) 세이브 동기화 단위 테스트: 메모리 NAS + 가짜 존재 작업
++import Foundation
++import Testing
++#if canImport(Compression)
++import Compression
++#endif
++@testable import SaveSync
++
++/// 메모리 NAS: 폴더 집합 + 파일
++actor MemoryDav: NasDav {
++    var dirs: Set<String> = [""]
++    var files: [String: Data] = [:]
++    var puts = 0
++    func key(_ p: [String]) -> String { p.joined(separator: "/") }
++    func parent(_ k: String) -> String { k.split(separator: "/").dropLast().joined(separator: "/") }
++
++    func list(_ path: [String]) async throws -> [String: Bool]? {
++        let k = key(path)
++        guard dirs.contains(k) else { return nil }
++        var out: [String: Bool] = [:]
++        for d in dirs where !d.isEmpty && parent(d) == k { out[String(d.split(separator: "/").last!)] = true }
++        for f in files.keys where parent(f) == k { out[String(f.split(separator: "/").last!)] = false }
++        return out
++    }
++    func get(_ path: [String]) async throws -> Data? { files[key(path)] }
++    func put(_ path: [String], _ data: Data) async throws {
++        guard dirs.contains(parent(key(path))) else { throw NasError("409") }
++        files[key(path)] = data; puts += 1
++    }
++    func mkcol(_ path: [String]) async throws {
++        guard dirs.contains(parent(key(path))) else { throw NasError("409") }
++        dirs.insert(key(path))
++    }
++    func move(_ from: [String], to: [String]) async throws {
++        let f = key(from), t = key(to)
++        guard dirs.contains(f), !dirs.contains(t) else { throw NasError("move") }
++        for d in dirs where d == f || d.hasPrefix(f + "/") { dirs.remove(d); dirs.insert(t + d.dropFirst(f.count)) }
++        for (k, v) in files where k.hasPrefix(f + "/") { files.removeValue(forKey: k); files[t + k.dropFirst(f.count)] = v }
++    }
++    func delete(_ path: [String]) async {
++        let f = key(path)
++        dirs = dirs.filter { $0 != f && !$0.hasPrefix(f + "/") }
++        files = files.filter { !$0.key.hasPrefix(f + "/") && $0.key != f }
++    }
++    /// 테스트용: NAS 에 다른 기기가 올린 세이브 폴더 넣기
++    func seed(_ path: [String], _ tree: SaveTree) {
++        var p: [String] = []
++        for s in path { p.append(s); dirs.insert(key(p)) }
++        for d in tree.dirs { dirs.insert(key(path) + "/" + d) }
++        for (rel, data) in tree.files {
++            var q = path
++            for s in rel.split(separator: "/").dropLast() { q.append(String(s)); dirs.insert(key(q)) }
++            files[key(path) + "/" + rel] = data
++        }
++    }
++    func tree(_ path: [String]) -> SaveTree? {
++        let k = key(path)
++        guard dirs.contains(k) else { return nil }
++        var fs: [String: Data] = [:]
++        for (f, d) in files where f.hasPrefix(k + "/") { fs[String(f.dropFirst(k.count + 1))] = d }
++        let ds = dirs.filter { $0.hasPrefix(k + "/") }.map { String($0.dropFirst(k.count + 1)) }
++        return SaveTree(files: fs, dirs: ds)
++    }
++    func names(_ path: [String]) -> [String] {
++        let k = key(path)
++        return dirs.filter { !$0.isEmpty && parent($0) == k }.map { String($0.split(separator: "/").last!) }.sorted()
++    }
++}
++
++/// 가짜 기기: 존재 작업(export / restore)을 S2Arm 서비스처럼 흉내 (계정 세이브 하나, 원하면 기기 세이브도)
++final class FakeDevice: @unchecked Sendable {
++    let lock = NSLock()
++    var account: SaveTree?
++    var device: SaveTree?
++    var restores = 0
++    static let sid = "0000000000000001", dsid = "0000000000000002"
++    init(account: SaveTree?, device: SaveTree? = nil) { self.account = account; self.device = device }
++
++    func archive() -> Data? {
++        lock.lock(); defer { lock.unlock() }
++        guard account != nil || device != nil else { return nil }
++        var payload: [String: Data] = [
++            "bis/system/save/8000000000000000/0/imkvdb.arc": Data("IMKV".utf8),
++            "bis/user/save/\(Self.sid)/ExtraData0": Data(repeating: 7, count: 64),
++            "system/Profiles.json": Data("{}".utf8),
++        ]
++        var dirs = ["bis/system/save", "bis/user/save"]
++        var entries: [[String: Any]] = []
++        for (sid, type, tree) in [(Self.sid, "account", account), (Self.dsid, "device", device)] {
++            guard let tree else { continue }
++            entries.append(["saveId": sid, "programId": "0100a00019de0000", "type": type, "userId": "0"])
++            for slot in ["0", "1"] {
++                dirs.append("bis/user/save/\(sid)/\(slot)")
++                for d in tree.dirs { dirs.append("bis/user/save/\(sid)/\(slot)/\(d)") }
++                for (rel, data) in tree.files { payload["bis/user/save/\(sid)/\(slot)/\(rel)"] = data }
++            }
++        }
++        let manifest: [String: Any] = [
++            "format": "S2ArmSave", "schema": 1, "layout": "ryujinx-data-v1", "platform": "ios", "createdAt": "2026-12-03T17:10:17+00:00",
++            "game": ["id": "0100A00019DE0000", "name": "Hades II", "version": 655360, "contentIdentity": "x"],
++            "saveEntries": entries, "users": ["ids": ["0"], "active": "0"], "deviceSettings": [String: Any](),
++            "directories": dirs.sorted(),
++            "files": payload.keys.sorted().map { ["path": $0, "size": payload[$0]!.count, "sha256": sha256Hex(payload[$0]!)] as [String: Any] },
++        ]
++        let json = try! JSONSerialization.data(withJSONObject: manifest)
++        return SaveZip.write(payload.keys.sorted().map { ("payload/" + $0, payload[$0]!) } + [("manifest.json", json)])
++    }
++
++    var ports: SaveSyncPorts {
++        SaveSyncPorts(
++            export: { url in
++                guard let d = self.archive() else { return false }
++                try d.write(to: url); return true
++            },
++            inspect: { _ in [] },
++            restore: { url in
++                let a = try SaveArchive(zip: try Data(contentsOf: url))
++                // 서비스처럼 검사: manifest 의 파일 목록 / sha 가 payload 와 같고, /0/ 과 /1/ 이 같아야 함
++                let files = a.manifest["files"] as! [[String: Any]]
++                #expect(Set(files.map { $0["path"] as! String }) == Set(a.payload.keys))
++                for f in files { #expect(sha256Hex(a.payload[f["path"] as! String]!) == f["sha256"] as! String) }
++                #expect(a.payload["bis/user/save/\(Self.sid)/ExtraData0"] != nil)   // 틀의 나머지는 그대로
++                self.lock.lock(); defer { self.lock.unlock() }
++                self.restores += 1
++                if a.entry("account") != nil { self.account = a.tree(saveId: Self.sid) }
++                if a.entry("device") != nil { self.device = a.tree(saveId: Self.dsid) }
++                let one = SaveTree(files: Dictionary(uniqueKeysWithValues: a.payload.filter { $0.key.hasPrefix("bis/user/save/\(Self.sid)/1/") }
++                    .map { (String($0.key.dropFirst("bis/user/save/\(Self.sid)/1/".count)), $0.value) }), dirs: [])
++                #expect(one.files == self.account?.files)
++            })
++    }
++}
++
++func tree(_ files: [String: String], dirs: [String] = []) -> SaveTree {
++    SaveTree(files: files.mapValues { Data($0.utf8) }, dirs: dirs)
++}
++
++final class TestClock: @unchecked Sendable {
++    let lock = NSLock()
++    var t: TimeInterval = 1_796_000_000   // 2026-12 쯤
++    func now() -> Date { lock.lock(); defer { lock.unlock() }; t += 61; return Date(timeIntervalSince1970: t) }
++}
++
++final class BaseBox: @unchecked Sendable {
++    let lock = NSLock()
++    var value: String?
++    func load() -> String? { lock.lock(); defer { lock.unlock() }; return value }
++    func store(_ s: String) { lock.lock(); defer { lock.unlock() }; value = s }
++}
++
++let utc = TimeZone(identifier: "UTC")!
++let game = ["saves", "oristail", "Hades II"]
++
++func engine(_ dav: MemoryDav, _ dev: FakeDevice, _ base: BaseBox, _ clock: TestClock) -> NasSaveEngine {
++    NasSaveEngine(dav: dav, account: "oristail", gameName: { "Hades II" }, deviceTag: "iPad", deviceName: "iPad", platform: "ipad",
++                  work: FileManager.default.temporaryDirectory.appendingPathComponent("nas-test-" + UUID().uuidString),
++                  ports: dev.ports, loadBase: { base.load() }, storeBase: { base.store($0) }, now: { clock.now() }, timeZone: utc)
++}
++
++// MARK: - 설정, 이름
++
++@Test func configNormalizesLikeSwitchDuo() {
++    #expect(NasConfig.normalize("https://abc.synology.me/") == "https://abc.synology.me/gamedata")
++    #expect(NasConfig.normalize("abc.synology.me:5006") == "https://abc.synology.me:5006/gamedata")
++    #expect(NasConfig.normalize("http://192.168.50.9:5005/gamedata/") == "http://192.168.50.9:5005/gamedata")
++    #expect(NasConfig(url: "x", user: "ori tail!", pass: "").account == "ori_tail_")
++    #expect(NasConfig(url: "x", user: "", pass: "").account == "shared")
++    #expect(NasConfig.safeName("Fire Emblem: Three Houses") == "Fire Emblem_ Three Houses")
++}
++
++@Test func gameNameFromIndex() {
++    let index = Data(#"{"updated":"x","games":[{"title_id":"0100a00019de0000","name":"Hades II"},{"title_id":"01","name":"Hollow Knight: Silksong"}]}"#.utf8)
++    #expect(NasConfig.gameName(index: index, titleID: "0100A00019DE0000") == "Hades II")
++    #expect(NasConfig.gameName(index: index, titleID: "01") == "Hollow Knight_ Silksong")
++    #expect(NasConfig.gameName(index: index, titleID: "02") == nil)
++}
++
++@Test func newestFollowsSwitchDuoRules() {
++    #expect(NasSaveEngine.newest(["20261204-211857-auto-iPad", "20261204-004233-auto-SwitchDuoPC-7cba32", "20261205-000000-auto-X.device",
++                                  ".20261206-000000-auto-X.part", "20261207-000000-before-import", "notes"]) == "20261204-211857-auto-iPad")
++    #expect(NasSaveEngine.label("20261204-004233-auto-SwitchDuoPC-7cba32") == "SwitchDuoPC-7cba32")
++}
++
++@Test func parsesSynologyPropfind() {
++    let xml = """
++    <?xml version="1.0" encoding="utf-8"?>
++    <D:multistatus xmlns:D="DAV:">
++    <D:response><D:href>/gamedata/saves/oristail/Hades%20II/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
++    <D:response><D:href>/gamedata/saves/oristail/Hades%20II/20261204-211857-auto-iPad/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
++    <D:response><D:href>https://nas.example:5006/gamedata/saves/oristail/Hades%20II/note.txt</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
++    </D:multistatus>
++    """
++    let base = URL(string: "https://nas.example:5006/gamedata/saves/oristail/Hades%20II/")!
++    #expect(WebDAVClient.parseList(Data(xml.utf8), base: base) == ["20261204-211857-auto-iPad": true, "note.txt": false])
++}
++
++// MARK: - ZIP
++
++@Test func zipRoundTripStored() throws {
++    let entries: [(String, Data)] = [("payload/a/b.bin", Data((0..<300).map { UInt8($0 % 251) })), ("payload/empty", Data()), ("manifest.json", Data("{}".utf8))]
++    let back = try SaveZip.read(SaveZip.write(entries))
++    #expect(back.map(\.0) == entries.map(\.0))
++    #expect(back.map(\.1) == entries.map(\.1))
++}
++
++#if canImport(Compression)
++/// S2Arm 서비스가 만드는 것처럼 deflate 로 압축된 ZIP 을 읽을 수 있어야 함
++@Test func zipReadsDeflated() throws {
++    let text = Data(String(repeating: "Hades II save data ", count: 200).utf8)
++    var dst = [UInt8](repeating: 0, count: text.count + 64)
++    let n = text.withUnsafeBytes { s in compression_encode_buffer(&dst, dst.count, s.bindMemory(to: UInt8.self).baseAddress!, text.count, nil, COMPRESSION_ZLIB) }
++    #expect(n > 0 && n < text.count)
++    let comp = Data(dst[0..<n])
++    // 손으로 deflate 항목 하나짜리 ZIP 을 만듦
++    var z = Data()
++    func le16(_ v: Int) { z.append(UInt8(v & 0xFF)); z.append(UInt8(v >> 8 & 0xFF)) }
++    func le32(_ v: UInt32) { for k in 0..<4 { z.append(UInt8(v >> (8 * UInt32(k)) & 0xFF)) } }
++    let name = Data("manifest.json".utf8), crc = SaveZip.crc32(text)
++    le32(0x0403_4b50); le16(20); le16(6); le16(8); le16(0); le16(0); le32(crc); le32(UInt32(n)); le32(UInt32(text.count)); le16(name.count); le16(0)
++    z.append(name); z.append(comp)
++    let cd = UInt32(z.count)
++    le32(0x0201_4b50); le16(20); le16(20); le16(6); le16(8); le16(0); le16(0); le32(crc); le32(UInt32(n)); le32(UInt32(text.count))
++    le16(name.count); le16(0); le16(0); le16(0); le16(0); le32(0); le32(0); z.append(name)
++    let cdSize = UInt32(z.count) - cd
++    le32(0x0605_4b50); le16(0); le16(0); le16(1); le16(1); le32(cdSize); le32(cd); le16(0)
++    let back = try SaveZip.read(z)
++    #expect(back.count == 1 && back[0].0 == "manifest.json" && back[0].1 == text)
++}
++#endif
++
++// MARK: - 동기화
++
++@Test func firstSyncUploadsSwitchDuoFolder() async throws {
++    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++    let dev = FakeDevice(account: tree(["Profile1.sav": "p1", "Data Dumps/x.txt": "x"], dirs: ["Data Dumps", "Screenshots"]))
++    let out = try await engine(dav, dev, base, clock).sync { _ in nil }
++    #expect(out == .uploaded)
++    let names = await dav.names(game)
++    #expect(names.count == 1 && names[0].hasSuffix("-auto-iPad") && NasSaveEngine.stamped(names[0]))
++    let up = await dav.tree(game + [names[0]])
++    #expect(up?.files == dev.account?.files)
++    #expect(up?.dirs.contains("Screenshots") == true)   // 빈 폴더도
++    // 두 번째는 그대로
++    #expect(try await engine(dav, dev, base, clock).sync { _ in nil } == .upToDate)
++}
++
++@Test func newerNasSaveIsTakenWhenDeviceUnchanged() async throws {
++    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++    let dev = FakeDevice(account: tree(["Profile1.sav": "old"]))
++    _ = try await engine(dav, dev, base, clock).sync { _ in nil }
++    let pc = tree(["Profile1.sav": "from pc", "Profile1_Temp.sav": "t"], dirs: ["Temp"])
++    await dav.seed(game + ["29991231-000000-auto-SwitchDuoPC-7cba32"], pc)
++    let out = try await engine(dav, dev, base, clock).sync { _ in Issue.record("물으면 안 됨"); return nil }
++    #expect(out == .downloaded(from: "SwitchDuoPC-7cba32"))
++    #expect(dev.account?.files == pc.files)
++    #expect(dev.restores == 1)
++    #expect(try await engine(dav, dev, base, clock).sync { _ in nil } == .upToDate)
++}
++
++@Test func bothChangedAsksAndRespectsChoice() async throws {
++    for pick in ["local", "remote", "later"] {
++        let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++        let dev = FakeDevice(account: tree(["Profile1.sav": "a"]))
++        _ = try await engine(dav, dev, base, clock).sync { _ in nil }
++        dev.account = tree(["Profile1.sav": "ipad played"])
++        let pc = tree(["Profile1.sav": "pc played"])
++        await dav.seed(game + ["29991231-000000-auto-SwitchDuoPC"], pc)
++        let out = try await engine(dav, dev, base, clock).sync { choices in
++            #expect(choices.count == 2 && choices[0].isLocal && choices[1].deviceName == "SwitchDuoPC")
++            return pick == "local" ? choices[0] : pick == "remote" ? choices[1] : nil
++        }
++        switch pick {
++        case "local":
++            #expect(out == .keptLocal)
++            #expect(await dav.names(game).count == 3)
++            #expect(dev.account?.files == tree(["Profile1.sav": "ipad played"]).files)
++        case "remote":
++            #expect(out == .tookRemote(from: "SwitchDuoPC"))
++            #expect(dev.account?.files == pc.files)
++        default:
++            #expect(out == .conflictSkipped)
++            #expect(dev.account?.files == tree(["Profile1.sav": "ipad played"]).files)
++        }
++    }
++}
++
++@Test func freshDeviceWithNasSavesAsksFirst() async throws {
++    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++    await dav.seed(game + ["20261203-231318-auto-SwitchDuoPC-restore"], tree(["Profile1.sav": "pc"]))
++    let dev = FakeDevice(account: tree(["Profile1.sav": "fresh"]))
++    let out = try await engine(dav, dev, base, clock).sync { choices in choices.first { !$0.isLocal } }
++    #expect(out == .tookRemote(from: "SwitchDuoPC-restore"))
++    #expect(dev.account?.files == tree(["Profile1.sav": "pc"]).files)
++}
++
++@Test func freshDeviceSameContentJustAdopts() async throws {
++    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++    await dav.seed(game + ["20261203-231318-auto-SwitchDuoPC"], tree(["Profile1.sav": "same"]))
++    let dev = FakeDevice(account: tree(["Profile1.sav": "same"]))
++    #expect(try await engine(dav, dev, base, clock).sync { _ in nil } == .upToDate)
++    #expect(dev.restores == 0)
++    #expect(await dav.names(game).count == 1)
++}
++
++@Test func noLocalSaveButNasHasOneExplains() async throws {
++    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++    await dav.seed(game + ["20261203-231318-auto-SwitchDuoPC"], tree(["Profile1.sav": "pc"]))
++    let dev = FakeDevice(account: nil)
++    await #expect(throws: NasError.self) { _ = try await engine(dav, dev, base, clock).sync { _ in nil } }
++    // 아무것도 없으면 조용히
++    #expect(try await engine(MemoryDav(), dev, base, clock).sync { _ in nil } == .upToDate)
++}
++
++@Test func uploadIfAheadOnlyWhenNasHasNothingNewer() async throws {
++    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++    let dev = FakeDevice(account: tree(["Profile1.sav": "a"]))
++    #expect(try await engine(dav, dev, base, clock).uploadIfAhead() == .uploaded)
++    #expect(try await engine(dav, dev, base, clock).uploadIfAhead() == .upToDate)
++    dev.account = tree(["Profile1.sav": "b"])
++    #expect(try await engine(dav, dev, base, clock).uploadIfAhead() == .uploaded)
++    #expect(await dav.names(game).count == 2)
++    await dav.seed(game + ["29991231-000000-auto-SwitchDuoPC"], tree(["Profile1.sav": "pc"]))
++    dev.account = tree(["Profile1.sav": "c"])
++    #expect(try await engine(dav, dev, base, clock).uploadIfAhead() == nil)   // NAS 가 더 새로움: 다음 시작 때 고름
++    #expect(await dav.names(game).count == 3)
++}
++
++@Test func deviceSaveGoesToDotDeviceFolder() async throws {
++    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
++    let dev = FakeDevice(account: tree(["a.sav": "1"]), device: tree(["dev.sav": "2"]))
++    #expect(try await engine(dav, dev, base, clock).sync { _ in nil } == .uploaded)
++    let names = await dav.names(game)
++    #expect(names.count == 2 && names.contains { $0.hasSuffix(".device") })
++    await dav.seed(game + ["29991231-000000-auto-SwitchDuoPC"], tree(["a.sav": "pc"]))
++    await dav.seed(game + ["29991231-000000-auto-SwitchDuoPC.device"], tree(["dev.sav": "pcdev"]))
++    #expect(try await engine(dav, dev, base, clock).sync { _ in nil } == .downloaded(from: "SwitchDuoPC"))
++    #expect(dev.device?.files == tree(["dev.sav": "pcdev"]).files)
++    #expect(dev.account?.files == tree(["a.sav": "pc"]).files)
++}
+diff --git a/shell/Sources/S2ArmShellHost/CloudSaves.swift b/shell/Sources/S2ArmShellHost/CloudSaves.swift
+index f501bb8..5083a41 100644
+--- a/shell/Sources/S2ArmShellHost/CloudSaves.swift
++++ b/shell/Sources/S2ArmShellHost/CloudSaves.swift
+@@ -20,7 +20,7 @@ enum CloudSaves {
+     #if os(tvOS)
+     static var enabled: Bool { true }   // tvOS：存档一直存进本机偏好（见下 tv*），不用选文件夹
+     #else
+-    static var enabled: Bool { picked != nil || ShellSettingsStore.current.cloudSavesBookmark != nil }
++    static var enabled: Bool { NasSettings.enabled || picked != nil || ShellSettingsStore.current.cloudSavesBookmark != nil }   // NAS 세이브(개인용 패치)가 켜져 있어도 동기화
+     #endif
+ 
+     #if os(tvOS)
+@@ -291,7 +291,7 @@ struct CloudSyncView: View {
+                 HStack(spacing: 10) {
+                     Image(systemName: icon).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.background)
+                         .frame(width: 30, height: 30).background(ShellPalette.cream, in: Circle())
+-                    Text(shellText("ICLOUD SAVES")).font(.system(size: 11.5, weight: .bold)).tracking(1.3).foregroundStyle(ShellPalette.muted)
++                    Text(NasSettings.enabled ? "NAS 세이브" : shellText("ICLOUD SAVES")).font(.system(size: 11.5, weight: .bold)).tracking(1.3).foregroundStyle(ShellPalette.muted)
+                 }
+                 Text(model.game).font(.system(size: 24, weight: .heavy)).tracking(-0.5).foregroundStyle(.white).lineLimit(2)
+                 content
+@@ -317,7 +317,7 @@ struct CloudSyncView: View {
+         case .syncing:
+             HStack(spacing: 10) {
+                 ProgressView().tint(ShellPalette.cream)
+-                Text(shellText("Checking saves with iCloud…")).font(.system(size: 15, weight: .medium)).foregroundStyle(ShellPalette.muted)
++                Text(NasSettings.enabled ? "NAS 와 세이브를 맞추는 중…" : shellText("Checking saves with iCloud…")).font(.system(size: 15, weight: .medium)).foregroundStyle(ShellPalette.muted)
+             }
+             Button(shellText("Skip sync and start")) { model.skip() }
+                 .font(.system(size: 14, weight: .semibold)).foregroundStyle(ShellPalette.muted).frame(maxWidth: .infinity)
+@@ -394,14 +394,14 @@ struct CloudSyncView: View {
+ }
+ 
+ @MainActor final class CloudSyncController: UIHostingController<CloudSyncView> {
+-    var engine: SaveSyncEngine?
+-    let make: (URL) -> SaveSyncEngine
++    var engine: (any SaveSyncRunner)?
++    let make: (URL) -> any SaveSyncRunner
+     let model: CloudSyncModel
+     let onDone: () -> Void
+     var work: Task<SaveSyncOutcome, Error>?
+     var finished = false
+     /// access 授权失效时先显示「重新选择」：当场弹系统文件夹选择器，选好就按新文件夹同步这一次（书签也重存）
+-    init(make: @escaping (URL) -> SaveSyncEngine, access: CloudSaves.Access, game: String, done: @escaping () -> Void) {
++    init(make: @escaping (URL) -> any SaveSyncRunner, access: CloudSaves.Access, game: String, done: @escaping () -> Void) {
+         self.make = make; self.onDone = done
+         model = CloudSyncModel(game: game)
+         if case .ready(let url) = access { engine = make(url) }
+@@ -452,7 +452,16 @@ struct CloudSyncView: View {
+     }
+ 
+     static func describe(_ outcome: SaveSyncOutcome) -> String {
+-        switch outcome {
++        if NasSettings.enabled {   // NAS 세이브 (개인용 패치)
++            switch outcome {
++            case .upToDate: return "세이브가 이미 NAS 와 같아요"
++            case .uploaded: return "이 기기 세이브를 NAS 에 올렸어요"
++            case .downloaded(let from), .tookRemote(let from): return "\(from) 의 세이브로 바꿨어요"
++            case .keptLocal: return "이 기기 세이브를 지키고 NAS 에 올렸어요"
++            case .conflictSkipped: return "이번엔 맞추지 않고 이 기기 세이브로 시작해요"
++            }
++        }
++        return switch outcome {
+         case .upToDate: shellText("Saves are up to date")
+         case .uploaded: shellText("Saved this device’s progress to iCloud")
+         case .downloaded(let from), .tookRemote(let from): shellText("Switched to the progress from \(from)")
+@@ -463,17 +472,18 @@ struct CloudSyncView: View {
+ }
+ 
+ /// 本款的同步引擎与显示名：没开云存档 / 没有存档身份或服务 / 游戏号无效时回 nil（原因已记日志）
+-@MainActor func cloudEngine(_ gameID: UnsafePointer<CChar>?) -> (SaveSyncEngine, String)? {
++@MainActor func cloudEngine(_ gameID: UnsafePointer<CChar>?) -> (any SaveSyncRunner, String)? {
+     #if os(tvOS)
+     guard let (make, name) = cloudSetup(gameID) else { return nil }
+     return (make(CloudSaves.tvSpillDirectory), name)
+     #else
++    if NasSettings.enabled { guard let (make, name) = cloudSetup(gameID) else { return nil }; return (make(URL(fileURLWithPath: NSTemporaryDirectory())), name) }   // NAS 세이브: 폴더 필요 없음
+     guard case .ready(let folder) = CloudSaves.access(), let (make, name) = cloudSetup(gameID) else { return nil }
+     return (make(folder), name)
+     #endif
+ }
+ /// 本款的「按文件夹造同步引擎」与显示名（不碰文件夹授权）：没开云存档 / 没有存档身份或服务 / 游戏号无效时回 nil（原因已记日志）
+-@MainActor func cloudSetup(_ gameID: UnsafePointer<CChar>?) -> ((URL) -> SaveSyncEngine, String)? {
++@MainActor func cloudSetup(_ gameID: UnsafePointer<CChar>?) -> ((URL) -> any SaveSyncRunner, String)? {
+     guard CloudSaves.enabled else { return nil }   // 没开云存档
+     guard let raw = s2a_shell_save_context() else { NSLog("S2Arm 云存档：本款没有存档身份或存档服务，不同步"); return nil }
+     defer { free(raw) }
+@@ -484,14 +494,18 @@ struct CloudSyncView: View {
+     let work = FileManager.default.temporaryDirectory.appendingPathComponent("s2a-cloud-sync", isDirectory: true)
+     let ports = CloudSaves.ports(context)
+     #if os(tvOS)
+-    let make = { (_: URL) -> SaveSyncEngine in
++    let make = { (_: URL) -> any SaveSyncRunner in
+         let slot = CloudSaves.tvSlot(gameID), state = CloudSaves.tvState
+         return SaveSyncEngine(folder: DeviceSaveStore(slot: slot, spillDirectory: CloudSaves.tvSpillDirectory), device: state.device(),
+                               deviceName: UIDevice.current.name, platform: "appletv", work: work, ports: ports,
+                               loadBase: { state.loadBase(slot) }, storeBase: { state.storeBase(slot, $0) })
+     }
+     #else
+-    let make = { (folder: URL) -> SaveSyncEngine in
++    let shownName = (context["game"] as? [String: Any])?["name"] as? String ?? gameID
++    if NasSettings.enabled, let nas = NasSettings.engine(gameID: gameID, fallbackName: shownName, work: work, ports: ports) {   // NAS 세이브 (개인용 패치)
++        return ({ _ in nas }, shownName)
++    }
++    let make = { (folder: URL) -> any SaveSyncRunner in
+         let key = CloudSaves.baseKey(folder: folder, gameID: gameID)
+         return SaveSyncEngine(folder: CloudSaveFolder(root: folder, gameID: gameID), device: CloudSaves.deviceID(), deviceName: UIDevice.current.name, platform: UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone",
+                               work: work, ports: ports,
+@@ -509,7 +523,7 @@ public func s2a_shell_cloud_sync_vc(_ gameID: UnsafePointer<CChar>?, _ done: (@c
+     #if os(tvOS)
+     let access = CloudSaves.Access.ready(CloudSaves.tvSpillDirectory)   // tvOS：本机偏好存储一直可用
+     #else
+-    let access = CloudSaves.access()
++    let access = NasSettings.enabled ? CloudSaves.Access.ready(URL(fileURLWithPath: NSTemporaryDirectory())) : CloudSaves.access()   // NAS 세이브: 폴더 권한 확인 없음
+     if case .off = access { return nil }
+     #endif
+     nonisolated(unsafe) let ctx = ctx
+@@ -546,4 +560,35 @@ public func s2a_shell_cloud_upload_background(_ gameID: UnsafePointer<CChar>?) {
+         await MainActor.run { CloudBackgroundUpload.finish() }
+     }
+ }
++
++/// 개인용 패치: "게임 전환"으로 끝낼 때, 프로세스를 닫기 전에 세이브를 올림 (NAS 든 iCloud 폴더든 켜진 쪽으로).
++///   NAS 에 더 새 세이브가 있으면 올리지 않음 (다음 시작 때 고름). 오래 걸려도 40초 뒤에는 그냥 닫음.
++///   반환 0 = 올릴 곳이 없음 (done 을 부르지 않음, 바로 닫으면 됨), 1 = 끝나면 done 을 부름 (아무 스레드)
++@MainActor @_cdecl("s2a_shell_cloud_upload_before_quit")
++public func s2a_shell_cloud_upload_before_quit(_ gameID: UnsafePointer<CChar>?, _ done: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?,
++                                               _ ctx: UnsafeMutableRawPointer?) -> Int32 {
++    guard let (engine, _) = cloudEngine(gameID) else { return 0 }
++    nonisolated(unsafe) let ctx = ctx
++    nonisolated(unsafe) let done = done
++    Task.detached {
++        let result = await withTaskGroup(of: String.self) { group in
++            group.addTask {
++                do {
++                    switch try await engine.uploadIfAhead() {
++                    case .uploaded?: return "올림"
++                    case nil: return "다른 기기에 더 새 세이브가 있어 올리지 않음"
++                    default: return "이미 최신"
++                    }
++                } catch { return "실패: " + CloudSaves.message(error) }
++            }
++            group.addTask { try? await Task.sleep(nanoseconds: 40_000_000_000); return "40초가 지나 그만둠" }
++            let first = await group.next() ?? ""
++            group.cancelAll()
++            return first
++        }
++        NSLog("S2Arm 세이브：게임 전환으로 종료 전 올리기 → %@", result)
++        done?(ctx)
++    }
++    return 1
++}
+ #endif
+diff --git a/shell/Sources/S2ArmShellHost/NasSaves.swift b/shell/Sources/S2ArmShellHost/NasSaves.swift
+new file mode 100644
+index 0000000..518ddd4
+--- /dev/null
++++ b/shell/Sources/S2ArmShellHost/NasSaves.swift
+@@ -0,0 +1,131 @@
++// NAS (WebDAV) 세이브: SwitchDuo 와 같은 주소·계정·형식 (개인용 패치, serenial84-create/s2arm-shell).
++//   켜져 있으면 iCloud 폴더 대신 이걸로 동기화 (게임 시작 전, 백그라운드로 갈 때, 게임 전환으로 종료할 때). 엔진은 SaveSync/NasSaveSync.swift
++import Foundation
++import SaveSync
++import Security
++#if canImport(UIKit)
++import UIKit
++#endif
++
++enum NasSettings {
++    static let urlKey = "S2ANas.url", userKey = "S2ANas.user", keychainService = "S2ANas"
++
++    static var enabled: Bool { !(UserDefaults.standard.string(forKey: urlKey) ?? "").isEmpty }
++    static var config: NasConfig? {
++        let url = UserDefaults.standard.string(forKey: urlKey) ?? ""
++        guard !url.isEmpty else { return nil }
++        let user = UserDefaults.standard.string(forKey: userKey) ?? ""
++        return NasConfig(url: url, user: user, pass: password(user) ?? "")
++    }
++    /// 설정 화면 한 줄: 꺼짐이면 nil
++    static var statusText: String? {
++        guard let c = config, let host = URL(string: c.url)?.host else { return nil }
++        return c.user.isEmpty ? host : "\(c.user) @ \(host)"
++    }
++
++    static func save(_ c: NasConfig) {
++        UserDefaults.standard.set(c.url, forKey: urlKey)
++        UserDefaults.standard.set(c.user, forKey: userKey)
++        setPassword(c.pass, for: c.user)
++        NSLog("S2Arm NAS 세이브：켬 (%@, 계정 폴더 %@)", c.url, c.account)
++    }
++    static func turnOff() {
++        UserDefaults.standard.removeObject(forKey: urlKey)
++        NSLog("S2Arm NAS 세이브：끔 (아이디·비밀번호는 남겨 둠)")
++    }
++
++    // ---- 비밀번호: 키체인 (안 되면 이 앱 설정에, 개인용)
++    static func query(_ user: String) -> [String: Any] {
++        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keychainService, kSecAttrAccount as String: user]
++    }
++    static func password(_ user: String) -> String? {
++        var q = query(user); q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
++        var out: CFTypeRef?
++        if SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data { return String(decoding: d, as: UTF8.self) }
++        return UserDefaults.standard.string(forKey: "S2ANas.fallbackPass." + user)
++    }
++    static func setPassword(_ pass: String, for user: String) {
++        SecItemDelete(query(user) as CFDictionary)
++        var q = query(user); q[kSecValueData as String] = Data(pass.utf8); q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
++        let st = SecItemAdd(q as CFDictionary, nil)
++        if st == errSecSuccess { UserDefaults.standard.removeObject(forKey: "S2ANas.fallbackPass." + user) }
++        else { NSLog("S2Arm NAS 세이브：키체인에 비밀번호를 못 넣어서(%d) 앱 설정에 둠", st); UserDefaults.standard.set(pass, forKey: "S2ANas.fallbackPass." + user) }
++    }
++
++    /// NAS 의 게임 폴더 이름: SwitchDuo games/index.json 의 이름 (못 읽으면 지난번 이름, 그것도 없으면 S2Arm 의 게임 이름)
++    static func gameName(dav: any NasDav, gameID: String, fallback: String) async -> String {
++        let key = "S2ANas.name." + gameID
++        if let index = try? await dav.get(["games", "index.json"]), let name = NasConfig.gameName(index: index, titleID: gameID) {
++            UserDefaults.standard.set(name, forKey: key)
++            return name
++        }
++        if let cached = UserDefaults.standard.string(forKey: key) { return cached }
++        let name = NasConfig.safeName(fallback)
++        NSLog("S2Arm NAS 세이브：games/index.json 에서 %@ 를 못 찾아 S2Arm 이름 \"%@\" 로 씀", gameID, name)
++        return name.isEmpty ? gameID : name
++    }
++
++    /// 이 게임의 NAS 동기화 엔진 (설정이 꺼져 있으면 nil)
++    @MainActor static func engine(gameID: String, fallbackName: String, work: URL, ports: SaveSyncPorts) -> (any SaveSyncRunner)? {
++        guard let c = config else { return nil }
++        let dav = WebDAVClient(config: c)
++        #if canImport(UIKit)
++        let deviceName = UIDevice.current.name
++        let platform: String? = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
++        #else
++        let deviceName = "iOS", platform: String? = nil
++        #endif
++        let baseKey = "S2ANas.base.\(c.account).\(gameID)"
++        return NasSaveEngine(dav: dav, account: c.account, gameName: { await gameName(dav: dav, gameID: gameID, fallback: fallbackName) },
++                             deviceTag: deviceName, deviceName: deviceName, platform: platform, work: work, ports: ports,
++                             loadBase: { UserDefaults.standard.string(forKey: baseKey) }, storeBase: { UserDefaults.standard.set($0, forKey: baseKey) })
++    }
++
++    #if canImport(UIKit) && !os(tvOS)
++    /// 설정 → "NAS 세이브" → 설정…: 주소·아이디·비밀번호를 받고, 연결을 확인한 뒤 저장
++    @MainActor static func present(url: String? = nil, user: String? = nil, pass: String? = nil) {
++        guard let top = topController() else { return }
++        let now = config
++        let a = UIAlertController(title: "NAS 세이브 (WebDAV)",
++                                  message: "SwitchDuo 와 같은 주소, 아이디, 비밀번호를 넣어요. 세이브를 SwitchDuo 와 같은 saves/<계정>/<게임>/ 에 주고받아요.\n예: https://xxx.synology.me:5006 (주소만 넣으면 /gamedata 가 붙어요)",
++                                  preferredStyle: .alert)
++        a.addTextField { t in
++            t.placeholder = "https://xxx.synology.me:5006"; t.text = url ?? now?.url ?? ""
++            t.keyboardType = .URL; t.autocapitalizationType = .none; t.autocorrectionType = .no; t.clearButtonMode = .whileEditing
++        }
++        a.addTextField { t in
++            t.placeholder = "아이디"; t.text = user ?? now?.user ?? ""
++            t.autocapitalizationType = .none; t.autocorrectionType = .no; t.textContentType = .username
++        }
++        a.addTextField { t in
++            t.placeholder = "비밀번호"; t.text = pass ?? now?.pass ?? ""
++            t.isSecureTextEntry = true; t.textContentType = .password
++        }
++        a.addAction(UIAlertAction(title: "연결 확인 후 저장", style: .default) { _ in
++            let f = a.textFields ?? []
++            func text(_ i: Int) -> String { i < f.count ? (f[i].text ?? "") : "" }
++            let c = NasConfig(url: text(0), user: text(1), pass: text(2))
++            guard !c.url.isEmpty else { return }
++            Task { @MainActor in
++                let why = await WebDAVClient(config: c).test()
++                guard let top = topController() else { return }
++                if why == nil {
++                    save(c)
++                    let ok = UIAlertController(title: "연결됐어요", message: "이제 게임을 시작하기 전과 끝낼 때 세이브를 NAS 의 saves/\(c.account)/ 와 맞춰요.", preferredStyle: .alert)
++                    ok.addAction(UIAlertAction(title: "확인", style: .default))
++                    top.present(ok, animated: true)
++                } else {
++                    let bad = UIAlertController(title: "연결하지 못했어요", message: why, preferredStyle: .alert)
++                    bad.addAction(UIAlertAction(title: "다시 입력", style: .default) { _ in present(url: c.url, user: c.user, pass: c.pass) })
++                    bad.addAction(UIAlertAction(title: "그래도 저장", style: .destructive) { _ in save(c) })
++                    bad.addAction(UIAlertAction(title: "취소", style: .cancel))
++                    top.present(bad, animated: true)
++                }
++            }
++        })
++        if enabled { a.addAction(UIAlertAction(title: "NAS 세이브 끄기", style: .destructive) { _ in turnOff() }) }
++        a.addAction(UIAlertAction(title: "취소", style: .cancel))
++        top.present(a, animated: true)
++    }
++    #endif
++}
+diff --git a/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift b/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
+index 9df06fd..6180ab3 100644
+--- a/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
++++ b/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
+@@ -491,7 +491,11 @@ public final class S2ArmShellHostModel {
+                      onManageSaves: { [weak self] id in self?.manageSaves(id) })
+         actions.onReorderGames = { [weak self] sources, before in self?.reorderGames(sources, before: before) ?? false }
+         actions.onReportProblem = { s2a_shell_report_problem() }
+-        actions.onManageStorage = { [weak self] in self?.storageOpen = true }   // 设置 →「存储」（#1606）：只读总览
++        actions.onManageStorage = { [weak self] in self?.storageOpen = true }
++        #if canImport(UIKit) && !os(tvOS)
++        actions.onConfigureNas = { NasSettings.present() }   // 개인용 패치: NAS 세이브 (WebDAV)
++        actions.nasStatus = { NasSettings.statusText }
++        #endif   // 设置 →「存储」（#1606）：只读总览
+         #if !os(tvOS)
+         actions.signingCertStatus = { String(cString: s2a_shell_cert_status()) }   // 签名证书（0.6.0，宿主 ios/cert_import.m）：手机上自己签导入的游戏用哪张
+         actions.onImportSigningCert = { s2a_shell_cert_p12() }
+diff --git a/shell/Sources/ShellUI/LibraryView.swift b/shell/Sources/ShellUI/LibraryView.swift
+index 2ab40c0..9562226 100644
+--- a/shell/Sources/ShellUI/LibraryView.swift
++++ b/shell/Sources/ShellUI/LibraryView.swift
+@@ -537,6 +537,8 @@ public struct LibraryView: View {
+         a.onUseShellCloud = o.onUseShellCloud.map { act in { if !echo() { act($0) } } }
+         a.onClearShellData = o.onClearShellData.map { act in { if !echo() { act() } } }
+         a.onClearShellCloud = o.onClearShellCloud.map { act in { if !echo() { act() } } }
++        a.onConfigureNas = o.onConfigureNas.map { act in { if !echo() { act() } } }
++        a.nasStatus = o.nasStatus
+         a.onAddGameSource = o.onAddGameSource.map { act in { if !echo() { act() } } }
+         a.onRemoveGameSource = o.onRemoveGameSource.map { act in { if !echo() { act($0) } } }
+         a.onReportProblem = o.onReportProblem.map { act in { if !echo() { act() } } }
+diff --git a/shell/Sources/ShellUI/ShellInputs.swift b/shell/Sources/ShellUI/ShellInputs.swift
+index eaafc75..793db51 100644
+--- a/shell/Sources/ShellUI/ShellInputs.swift
++++ b/shell/Sources/ShellUI/ShellInputs.swift
+@@ -332,6 +332,9 @@ public struct ShellActions {
+     public var onUseShellCloud: ((String) -> Void)?
+     public var onClearShellData: (() -> Void)?
+     public var onClearShellCloud: (() -> Void)?
++    /// 개인용 패치: 설정 → "NAS 세이브 (WebDAV)" 의 설정… 버튼, 그리고 지금 상태 한 줄 (꺼짐 = nil). onConfigureNas 가 nil 이면 그룹을 안 보임
++    public var onConfigureNas: (() -> Void)? = nil
++    public var nasStatus: (() -> String?)? = nil
+     /// S2Arm: settings → "Game sources": folders, such as one on an external drive, whose exported games are read in place.
+     /// Adding opens the folder picker; removing takes that folder's games off this device (the files in it stay). Nil hides the group.
+     public var onAddGameSource: (() -> Void)? = nil
+diff --git a/shell/Sources/ShellUI/ShellSettingsView.swift b/shell/Sources/ShellUI/ShellSettingsView.swift
+index 17c1845..6ad51af 100644
+--- a/shell/Sources/ShellUI/ShellSettingsView.swift
++++ b/shell/Sources/ShellUI/ShellSettingsView.swift
+@@ -188,6 +188,19 @@ struct ShellSettingsView: View {
+                                 }
+                             }
+                         }
++                        // 개인용 패치: NAS 세이브 (WebDAV, SwitchDuo 와 같은 주소·형식)
++                        if let configureNas = actions.onConfigureNas {
++                            let status = actions.nasStatus?()
++                            SettingsGroup(title: "NAS 세이브 (WebDAV)") {
++                                SourceRow(symbol: status == nil ? "externaldrive.badge.xmark" : "externaldrive.badge.checkmark",
++                                          title: status ?? ShellStrings.text("Off"),
++                                          note: "SwitchDuo 와 같은 NAS 주소와 계정을 넣으면, 게임을 시작하기 전과 끝낼 때 세이브를 SwitchDuo 와 같은 saves/<계정>/<게임>/ 폴더로 주고받아요. 켜 두면 위의 iCloud 폴더 대신 이걸 써요.") {
++                                    Button(status == nil ? "설정…" : "바꾸기…") { configureNas() }
++                                        .buttonStyle(ShellButtonStyle(fills: true)).accessibilityIdentifier("shellSettings.nas")
++                                        .shellTarget("shs.nas") { configureNas() }
++                                }
++                            }
++                        }
+                         // S2Arm: the upstream Touch controls group (size, stick, arrangement) is left out. The game reads its own
+                         // per-game layout (each game's settings → button positions), never these shell settings (#372).
+                         SettingsGroup(title: ShellStrings.text("Interface")) {

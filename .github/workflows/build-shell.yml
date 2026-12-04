@@ -71,6 +71,11 @@ jobs:
           fi
           xcrun --sdk iphoneos metal --version
           echo "S2A_DEVELOPER_DIR=${{ inputs.xcode }}/Contents/Developer" >> "$GITHUB_ENV"
+      - name: SaveSync 단위 테스트
+        run: |
+          cd s2/launchers/shared/SaveSync
+          swift test 2>&1 | grep -vE "^\[[0-9]+/[0-9]+\] (Compiling|Emitting|Write|Linking)" | tail -n 80
+          exit ${PIPESTATUS[0]}
       - name: 고정 의존성 준비
         run: |
           cd s2

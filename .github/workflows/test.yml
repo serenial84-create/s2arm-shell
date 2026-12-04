@@ -1,0 +1,45 @@
+# 패치 빠른 확인 (셸 전체 빌드 전에): 업스트림에 patches/*.patch 를 얹고
+#   1) SaveSync 단위 테스트 (NAS 세이브 동기화 포함)  2) 셸 Swift 패키지를 iOS 로 컴파일만
+name: test
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 업스트림 태그 또는 커밋
+        default: v0.6.13
+      xcode:
+        description: Xcode 경로
+        default: /Applications/Xcode_27.1.app
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ours
+      - name: 업스트림 받기와 패치 얹기
+        run: |
+          git init -q s2 && cd s2
+          git remote add origin https://github.com/jhaizhou-ops/S2Arm.git
+          git fetch -q --depth 1 origin "${{ inputs.ref }}"
+          git checkout -q FETCH_HEAD
+          for p in ../ours/patches/*.patch; do [ -f "$p" ] || continue; echo "패치: $p"; git apply --whitespace=nowarn "$p"; done
+      - name: Xcode 선택
+        run: |
+          sudo xcode-select -s "${{ inputs.xcode }}"
+          xcodebuild -version
+      - name: SaveSync 단위 테스트
+        run: |
+          cd s2/launchers/shared/SaveSync
+          swift test 2>&1 | tee "$RUNNER_TEMP/test.log" | grep -vE "^\[[0-9]+/[0-9]+\] (Compiling|Emitting|Write|Linking)" | tail -n 150
+          exit ${PIPESTATUS[0]}
+      - name: 셸 Swift 패키지 iOS 컴파일
+        run: |
+          cd s2/shell
+          xcodebuild -list | head -30
+          set -o pipefail
+          xcodebuild -scheme S2ArmShellUI-Package -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/dd" build 2>&1 \
+            | tee "$RUNNER_TEMP/xcb.log" | grep -E "error:|BUILD (SUCCEEDED|FAILED)|\*\* " | head -n 120
