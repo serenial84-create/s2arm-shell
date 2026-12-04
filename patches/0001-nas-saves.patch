@@ -712,7 +712,7 @@ index 0000000..8504bc7
 +}
 diff --git a/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
 new file mode 100644
-index 0000000..f2689d0
+index 0000000..50c4a86
 --- /dev/null
 +++ b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
 @@ -0,0 +1,339 @@
@@ -786,7 +786,7 @@ index 0000000..f2689d0
 +}
 +
 +/// 가짜 기기: 존재 작업(export / restore)을 S2Arm 서비스처럼 흉내 (계정 세이브 하나, 원하면 기기 세이브도)
-+final class FakeDevice: @unchecked Sendable {
++final class NasFakeDevice: @unchecked Sendable {
 +    let lock = NSLock()
 +    var account: SaveTree?
 +    var device: SaveTree?
@@ -869,7 +869,7 @@ index 0000000..f2689d0
 +let utc = TimeZone(identifier: "UTC")!
 +let game = ["saves", "oristail", "Hades II"]
 +
-+func engine(_ dav: MemoryDav, _ dev: FakeDevice, _ base: BaseBox, _ clock: TestClock) -> NasSaveEngine {
++func engine(_ dav: MemoryDav, _ dev: NasFakeDevice, _ base: BaseBox, _ clock: TestClock) -> NasSaveEngine {
 +    NasSaveEngine(dav: dav, account: "oristail", gameName: { "Hades II" }, deviceTag: "iPad", deviceName: "iPad", platform: "ipad",
 +                  work: FileManager.default.temporaryDirectory.appendingPathComponent("nas-test-" + UUID().uuidString),
 +                  ports: dev.ports, loadBase: { base.load() }, storeBase: { base.store($0) }, now: { clock.now() }, timeZone: utc)
@@ -950,7 +950,7 @@ index 0000000..f2689d0
 +
 +@Test func firstSyncUploadsSwitchDuoFolder() async throws {
 +    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
-+    let dev = FakeDevice(account: tree(["Profile1.sav": "p1", "Data Dumps/x.txt": "x"], dirs: ["Data Dumps", "Screenshots"]))
++    let dev = NasFakeDevice(account: tree(["Profile1.sav": "p1", "Data Dumps/x.txt": "x"], dirs: ["Data Dumps", "Screenshots"]))
 +    let out = try await engine(dav, dev, base, clock).sync { _ in nil }
 +    #expect(out == .uploaded)
 +    let names = await dav.names(game)
@@ -964,7 +964,7 @@ index 0000000..f2689d0
 +
 +@Test func newerNasSaveIsTakenWhenDeviceUnchanged() async throws {
 +    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
-+    let dev = FakeDevice(account: tree(["Profile1.sav": "old"]))
++    let dev = NasFakeDevice(account: tree(["Profile1.sav": "old"]))
 +    _ = try await engine(dav, dev, base, clock).sync { _ in nil }
 +    let pc = tree(["Profile1.sav": "from pc", "Profile1_Temp.sav": "t"], dirs: ["Temp"])
 +    await dav.seed(game + ["29991231-000000-auto-SwitchDuoPC-7cba32"], pc)
@@ -978,7 +978,7 @@ index 0000000..f2689d0
 +@Test func bothChangedAsksAndRespectsChoice() async throws {
 +    for pick in ["local", "remote", "later"] {
 +        let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
-+        let dev = FakeDevice(account: tree(["Profile1.sav": "a"]))
++        let dev = NasFakeDevice(account: tree(["Profile1.sav": "a"]))
 +        _ = try await engine(dav, dev, base, clock).sync { _ in nil }
 +        dev.account = tree(["Profile1.sav": "ipad played"])
 +        let pc = tree(["Profile1.sav": "pc played"])
@@ -1005,7 +1005,7 @@ index 0000000..f2689d0
 +@Test func freshDeviceWithNasSavesAsksFirst() async throws {
 +    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
 +    await dav.seed(game + ["20261203-231318-auto-SwitchDuoPC-restore"], tree(["Profile1.sav": "pc"]))
-+    let dev = FakeDevice(account: tree(["Profile1.sav": "fresh"]))
++    let dev = NasFakeDevice(account: tree(["Profile1.sav": "fresh"]))
 +    let out = try await engine(dav, dev, base, clock).sync { choices in choices.first { !$0.isLocal } }
 +    #expect(out == .tookRemote(from: "SwitchDuoPC-restore"))
 +    #expect(dev.account?.files == tree(["Profile1.sav": "pc"]).files)
@@ -1014,7 +1014,7 @@ index 0000000..f2689d0
 +@Test func freshDeviceSameContentJustAdopts() async throws {
 +    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
 +    await dav.seed(game + ["20261203-231318-auto-SwitchDuoPC"], tree(["Profile1.sav": "same"]))
-+    let dev = FakeDevice(account: tree(["Profile1.sav": "same"]))
++    let dev = NasFakeDevice(account: tree(["Profile1.sav": "same"]))
 +    #expect(try await engine(dav, dev, base, clock).sync { _ in nil } == .upToDate)
 +    #expect(dev.restores == 0)
 +    #expect(await dav.names(game).count == 1)
@@ -1023,7 +1023,7 @@ index 0000000..f2689d0
 +@Test func noLocalSaveButNasHasOneExplains() async throws {
 +    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
 +    await dav.seed(game + ["20261203-231318-auto-SwitchDuoPC"], tree(["Profile1.sav": "pc"]))
-+    let dev = FakeDevice(account: nil)
++    let dev = NasFakeDevice(account: nil)
 +    await #expect(throws: NasError.self) { _ = try await engine(dav, dev, base, clock).sync { _ in nil } }
 +    // 아무것도 없으면 조용히
 +    #expect(try await engine(MemoryDav(), dev, base, clock).sync { _ in nil } == .upToDate)
@@ -1031,7 +1031,7 @@ index 0000000..f2689d0
 +
 +@Test func uploadIfAheadOnlyWhenNasHasNothingNewer() async throws {
 +    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
-+    let dev = FakeDevice(account: tree(["Profile1.sav": "a"]))
++    let dev = NasFakeDevice(account: tree(["Profile1.sav": "a"]))
 +    #expect(try await engine(dav, dev, base, clock).uploadIfAhead() == .uploaded)
 +    #expect(try await engine(dav, dev, base, clock).uploadIfAhead() == .upToDate)
 +    dev.account = tree(["Profile1.sav": "b"])
@@ -1045,7 +1045,7 @@ index 0000000..f2689d0
 +
 +@Test func deviceSaveGoesToDotDeviceFolder() async throws {
 +    let dav = MemoryDav(), base = BaseBox(), clock = TestClock()
-+    let dev = FakeDevice(account: tree(["a.sav": "1"]), device: tree(["dev.sav": "2"]))
++    let dev = NasFakeDevice(account: tree(["a.sav": "1"]), device: tree(["dev.sav": "2"]))
 +    #expect(try await engine(dav, dev, base, clock).sync { _ in nil } == .uploaded)
 +    let names = await dav.names(game)
 +    #expect(names.count == 2 && names.contains { $0.hasSuffix(".device") })
