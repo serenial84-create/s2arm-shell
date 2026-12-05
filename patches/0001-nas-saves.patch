@@ -1,8 +1,8 @@
 diff --git a/ios/app.m b/ios/app.m
-index 02698a1..0d84bc6 100644
+index b28baf2..12ede1c 100644
 --- a/ios/app.m
 +++ b/ios/app.m
-@@ -53,6 +53,8 @@ void s2a_shell_refresh(void) __attribute__((weak_import));
+@@ -52,6 +52,8 @@ void s2a_shell_refresh(void) __attribute__((weak_import));
  void *s2a_shell_cloud_sync_vc(const char *game_id, void (*done)(void *ctx), void *ctx) __attribute__((weak_import));
  // 弱链接[ios]：s2a_shell_cloud_upload_background
  void s2a_shell_cloud_upload_background(const char *game_id) __attribute__((weak_import));
@@ -11,7 +11,7 @@ index 02698a1..0d84bc6 100644
  void s2a_boot_rebase(const char *why);   // boot.c：起局计时起点改为此刻（多款容器点 Play；不进 native.h——它在抽取阶段键里，改它冷全库）
  const char *s2a_host_pre_ui_checks(void);   // host_main.c：起 UIKit 前读游戏相关值的检查（多款容器在选游戏之后调）
  #include <stdatomic.h>
-@@ -111,6 +113,12 @@ static void settings_restart_result(int result, const char *detail, void *contex
+@@ -110,6 +112,12 @@ static void settings_restart_result(int result, const char *detail, void *contex
      NSString *error = result ? (detail && s2a_l10n_zh() ? [NSString stringWithUTF8String:detail] : S2AL(@"app.restart.failed")) : nil;
      dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
  }
@@ -24,7 +24,7 @@ index 02698a1..0d84bc6 100644
  // 切换游戏（多款容器）：一个进程只跑一款，换游戏 = 照退出流程收尾（等存档写完）、结束进程，再点开 App 就是游戏库（willConnect 容器分支）。
  //   确认框同游戏内「存档管理」的退出确认（save_transfer.m s2a_ios_save_present）：先提醒在游戏里存档；收尾放后台队列，主线程不等
  static void switch_game_present(UIViewController *presenter) {
-@@ -121,8 +129,19 @@ static void switch_game_present(UIViewController *presenter) {
+@@ -120,8 +128,19 @@ static void switch_game_present(UIViewController *presenter) {
      [alert addAction:[UIAlertAction actionWithTitle:S2APICK(S2A_DPROMPT_HOME_QUIT_DECLINE) style:UIAlertActionStyleCancel handler:nil]];
      [alert addAction:[UIAlertAction actionWithTitle:S2APICK(S2A_DPROMPT_SWITCH_GAME_ACCEPT) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *item) {
          (void)item; LOG("切换游戏：玩家确认，收尾退出，下次打开回到游戏库");
@@ -1756,10 +1756,10 @@ index 0000000..518ddd4
 +    #endif
 +}
 diff --git a/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift b/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
-index 9df06fd..a208cb4 100644
+index 8fa641f..bf8f2ea 100644
 --- a/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
 +++ b/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
-@@ -491,7 +491,12 @@ public final class S2ArmShellHostModel {
+@@ -509,7 +509,12 @@ public final class S2ArmShellHostModel {
                       onManageSaves: { [weak self] id in self?.manageSaves(id) })
          actions.onReorderGames = { [weak self] sources, before in self?.reorderGames(sources, before: before) ?? false }
          actions.onReportProblem = { s2a_shell_report_problem() }
@@ -1788,10 +1788,10 @@ index 2ab40c0..83c4d51 100644
          a.onRemoveGameSource = o.onRemoveGameSource.map { act in { if !echo() { act($0) } } }
          a.onReportProblem = o.onReportProblem.map { act in { if !echo() { act() } } }
 diff --git a/shell/Sources/ShellUI/ShellInputs.swift b/shell/Sources/ShellUI/ShellInputs.swift
-index eaafc75..9b67719 100644
+index d8b353a..78e1de1 100644
 --- a/shell/Sources/ShellUI/ShellInputs.swift
 +++ b/shell/Sources/ShellUI/ShellInputs.swift
-@@ -332,6 +332,11 @@ public struct ShellActions {
+@@ -337,6 +337,11 @@ public struct ShellActions {
      public var onUseShellCloud: ((String) -> Void)?
      public var onClearShellData: (() -> Void)?
      public var onClearShellCloud: (() -> Void)?

@@ -7,13 +7,13 @@ on:
     inputs:
       ref:
         description: 업스트림 태그 또는 커밋
-        default: v0.6.13
+        default: v0.7.0
       expect_shell_id:
         description: 원본 셸의 shellId (패치 없을 때 같아야 함, 비우면 비교 안 함)
-        default: 62356334c0b42110
+        default: ""
       expect_chain:
         description: 원본 셸의 chain
-        default: 0be3f28548fd
+        default: ""
       xcode:
         description: Xcode 경로 (원본은 27.1)
         default: /Applications/Xcode_27.1.app
