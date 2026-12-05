@@ -48,10 +48,10 @@ index b28baf2..12ede1c 100644
  }
 diff --git a/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift b/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift
 new file mode 100644
-index 0000000..33e5c73
+index 0000000..9d8cb5d
 --- /dev/null
 +++ b/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,759 @@
 +// NAS (WebDAV) 세이브 동기화: SwitchDuo(안드로이드 nx2android_yyg) 와 같은 형식으로 주고받음 (개인용 패치, serenial84-create/s2arm-shell).
 +//   NAS: <주소>/saves/<계정>/<게임 이름>/<yyyyMMdd-HHmmss>-auto-<기기>/<게임 세이브 파일 그대로>  (기기 세이브는 같은 이름 + ".device")
 +//   규칙은 SwitchDuo NasSync.sync 와 같음: 이름 앞 날짜-시간이 가장 늦은 폴더가 "NAS 최신". 올릴 때는 .<이름>.part 로 올린 뒤 MOVE.
@@ -766,6 +766,9 @@ index 0000000..33e5c73
 +    public let title: String         // 보여 줄 이름
 +    public let s2armSize: Int64?
 +    public let imgSize: Int64?
++    /// 바뀐 표시 (index.json 의 "크기-수정시각", 없으면 크기만). 아이패드가 마지막으로 받은 것과 다르면 업데이트
++    public let s2armStamp: String?
++    public let imgStamp: String?
 +    public var total: Int64 { (s2armSize ?? 0) + (imgSize ?? 0) }
 +}
 +
@@ -773,7 +776,7 @@ index 0000000..33e5c73
 +    public static let folder = ["ios", "games"]
 +
 +    public static func packs(_ entries: [NasEntry], index: Data?) -> [NasGamePack] {
-+        struct Row: Decodable { let file: String; let id: String?; let name: String? }
++        struct Row: Decodable { let file: String; let id: String?; let name: String?; let s2armStamp: String?; let imgStamp: String? }
 +        struct Index: Decodable { let games: [Row] }
 +        var meta: [String: Row] = [:]
 +        if let index, let i = try? JSONDecoder().decode(Index.self, from: index) { for r in i.games { meta[r.file] = r } }
@@ -784,16 +787,36 @@ index 0000000..33e5c73
 +            else if lower.hasSuffix(".img") { img[String(e.name.dropLast(4))] = e.size }
 +        }
 +        return Set(s2arm.keys).union(img.keys)
-+            .map { f in NasGamePack(file: f, gameID: meta[f]?.id, title: meta[f]?.name ?? f, s2armSize: s2arm[f], imgSize: img[f]) }
++            .map { f in
++                NasGamePack(file: f, gameID: meta[f]?.id, title: meta[f]?.name ?? f, s2armSize: s2arm[f], imgSize: img[f],
++                            s2armStamp: s2arm[f] == nil ? nil : (meta[f]?.s2armStamp ?? s2arm[f].map { "\($0)" }),
++                            imgStamp: img[f] == nil ? nil : (meta[f]?.imgStamp ?? img[f].map { "\($0)" }))
++            }
 +            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
++    }
++}
++
++/// 이 기기가 NAS 에서 마지막으로 받은 표시와 비교한 상태
++public enum NasGameState: Equatable, Sendable {
++    case notHere              // 이 기기에 없음: 전체 받기
++    case upToDate             // 받은 것과 같음
++    case programUpdate        // .s2arm 만 바뀜 (또는 PC 에서 보낸 게임이라 받은 기록이 없음): .s2arm 만 받기
++    case fullUpdate           // .img 도 바뀜: 전체 받기
++
++    /// installed: 이 기기 게임 목록에 있음, got: 마지막으로 받은 표시 (s2arm, img)
++    public static func of(_ p: NasGamePack, installed: Bool, got: (s2arm: String?, img: String?)?) -> NasGameState {
++        guard let got else { return installed ? .programUpdate : .notHere }
++        if let i = p.imgStamp, let g = got.img, i != g { return .fullUpdate }
++        if let s = p.s2armStamp, s != got.s2arm { return .programUpdate }
++        return .upToDate
 +    }
 +}
 diff --git a/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
 new file mode 100644
-index 0000000..7d43f47
+index 0000000..0d29328
 --- /dev/null
 +++ b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,384 @@
 +// NAS (WebDAV, SwitchDuo 형식) 세이브 동기화 단위 테스트: 메모리 NAS + 가짜 존재 작업
 +import Foundation
 +import Testing
@@ -1162,6 +1185,22 @@ index 0000000..7d43f47
 +    #expect(dev.device?.files == tree(["dev.sav": "pcdev"]).files)
 +    #expect(dev.account?.files == tree(["a.sav": "pc"]).files)
 +}
++
++@Test func gameStateFollowsStamps() {
++    let index = Data(#"{"schema":1,"games":[{"file":"Silk","id":"010013C00E930000","name":"Silk","s2armStamp":"52-200","imgStamp":"6786-100"}]}"#.utf8)
++    let entries = [NasEntry(name: "Silk.s2arm", isDir: false, size: 52), NasEntry(name: "Silk.img", isDir: false, size: 6786),
++                   NasEntry(name: "Bare.s2arm", isDir: false, size: 7)]
++    let packs = NasGameShelf.packs(entries, index: index)
++    let silk = packs.first { $0.file == "Silk" }!, bare = packs.first { $0.file == "Bare" }!
++    #expect(silk.s2armStamp == "52-200" && silk.imgStamp == "6786-100")
++    #expect(bare.s2armStamp == "7" && bare.imgStamp == nil)   // index 에 없으면 크기로
++    #expect(NasGameState.of(silk, installed: false, got: nil) == .notHere)
++    #expect(NasGameState.of(silk, installed: true, got: nil) == .programUpdate)          // PC 에서 보낸 게임: .s2arm 만
++    #expect(NasGameState.of(silk, installed: true, got: ("52-200", "6786-100")) == .upToDate)
++    #expect(NasGameState.of(silk, installed: true, got: ("52-100", "6786-100")) == .programUpdate)
++    #expect(NasGameState.of(silk, installed: true, got: ("52-100", "6786-050")) == .fullUpdate)
++    #expect(NasGameState.of(silk, installed: true, got: ("52-200", nil)) == .upToDate)
++}
 diff --git a/shell/Sources/S2ArmShellHost/CloudSaves.swift b/shell/Sources/S2ArmShellHost/CloudSaves.swift
 index f501bb8..5083a41 100644
 --- a/shell/Sources/S2ArmShellHost/CloudSaves.swift
@@ -1318,10 +1357,10 @@ index f501bb8..5083a41 100644
  #endif
 diff --git a/shell/Sources/S2ArmShellHost/NasGames.swift b/shell/Sources/S2ArmShellHost/NasGames.swift
 new file mode 100644
-index 0000000..bf04907
+index 0000000..b7a047d
 --- /dev/null
 +++ b/shell/Sources/S2ArmShellHost/NasGames.swift
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,350 @@
 +// NAS 에서 게임 받기 (개인용 패치, serenial84-create/s2arm-shell).
 +//   PC 런처 "폴더로 내보내기" 결과물(<이름>.s2arm + <이름>.img)을 NAS 의 <주소>/ios/games/ 에 모아 두면, 여기서 골라 받는다.
 +//   받은 파일은 Documents/Import Here 로 옮기기만 한다: 그 폴더는 앱이 지켜보고 있다가 .s2arm 먼저, .img 다음으로 가져간다
@@ -1372,7 +1411,29 @@ index 0000000..bf04907
 +    @Published var message: String?
 +    @Published var free: Int64 = 0
 +    @Published var got: Set<String> = []   // 이번에 받은 것
++    @Published private var records: [String: Record] = NasGamesModel.loadRecords()
 +    let installed: Set<String>
++
++    /// 이 기기가 NAS 에서 마지막으로 받은 표시 (파일 이름 앞부분 → .s2arm / .img 표시). 이 앱 설정에 둠
++    struct Record: Codable, Equatable { var s2arm: String?; var img: String? }
++    static let recordsKey = "S2ANas.gameRecords"
++    nonisolated static func loadRecords() -> [String: Record] {
++        guard let d = UserDefaults.standard.data(forKey: recordsKey) else { return [:] }
++        return (try? JSONDecoder().decode([String: Record].self, from: d)) ?? [:]
++    }
++    private func remember(_ file: String, s2arm: String?? = nil, img: String?? = nil) {
++        var r = records[file] ?? Record()
++        if let s2arm { r.s2arm = s2arm }
++        if let img { r.img = img }
++        records[file] = r
++        if let d = try? JSONEncoder().encode(records) { UserDefaults.standard.set(d, forKey: Self.recordsKey) }
++    }
++
++    func state(_ p: NasGamePack) -> NasGameState {
++        let here = p.gameID.map { installed.contains($0.uppercased()) } ?? false
++        let r = records[p.file]
++        return NasGameState.of(p, installed: here || got.contains(p.file), got: r.map { ($0.s2arm, $0.img) })
++    }
 +    private var downloader: NasDownloader?
 +    private var resumeData: [String: Data] = [:]   // 파일 이름 → 이어 받기 정보 (앱이 켜져 있는 동안만)
 +
@@ -1400,20 +1461,22 @@ index 0000000..bf04907
 +        }
 +    }
 +
-+    func get(_ p: NasGamePack) {
++    /// programOnly: .s2arm 만 받음 (업데이트: 게임 자료 .img 는 그대로)
++    func get(_ p: NasGamePack, programOnly: Bool = false) {
 +        guard job == nil, let c = NasSettings.config else { return }
 +        refreshFree()
-+        if free > 0 && free < p.total + 1_000_000_000 {   // 여유 1GB (이어 받기 때도 전체로 봄)
-+            message = "공간이 모자라요. \(NasGames.size(p.total))를 받아야 하는데 남은 공간은 \(NasGames.size(free))예요."
++        let need = programOnly ? (p.s2armSize ?? 0) : p.total
++        if free > 0 && free < need + 1_000_000_000 {   // 여유 1GB (이어 받기 때도 전체로 봄)
++            message = "공간이 모자라요. \(NasGames.size(need))를 받아야 하는데 남은 공간은 \(NasGames.size(free))예요."
 +            return
 +        }
 +        message = nil
-+        Task { await run(p, c) }
++        Task { await run(p, c, programOnly: programOnly) }
 +    }
 +
 +    func stop() { downloader?.cancel() }
 +
-+    private func run(_ p: NasGamePack, _ c: NasConfig) async {
++    private func run(_ p: NasGamePack, _ c: NasConfig, programOnly: Bool) async {
 +        let dav = WebDAVClient(config: c)
 +        let dir = NasGames.importDir()
 +        UIApplication.shared.isIdleTimerDisabled = true   // 받는 동안 화면이 꺼지지 않게
@@ -1424,7 +1487,7 @@ index 0000000..bf04907
 +        }
 +        var files: [(String, Int64)] = []
 +        if let s = p.s2armSize { files.append((p.file + ".s2arm", s)) }   // 프로그램 먼저 (작음)
-+        if let s = p.imgSize { files.append((p.file + ".img", s)) }
++        if !programOnly, let s = p.imgSize { files.append((p.file + ".img", s)) }
 +        do {
 +            for (i, (name, size)) in files.enumerated() {
 +                let dest = dir.appendingPathComponent(name)
@@ -1449,10 +1512,16 @@ index 0000000..bf04907
 +                try? FileManager.default.removeItem(at: dest)
 +                try FileManager.default.moveItem(at: tmp, to: dest)   // Import Here 로: 앱이 알아서 가져감
 +                NSLog("S2Arm NAS 게임 받기：%@ (%lld 바이트) → %@", name, size, dest.path)
++                if name.hasSuffix(".s2arm") { remember(p.file, s2arm: .some(p.s2armStamp)) }
++                else { remember(p.file, img: .some(p.imgStamp)) }
 +            }
++            // .s2arm 만 받았고 .img 기록이 없으면 (PC 에서 보낸 게임): 지금 NAS 의 .img 와 같다고 보고 적어 둠. 다음에 .img 가 바뀌면 전체 업데이트로 보임
++            if programOnly, records[p.file]?.img == nil { remember(p.file, img: .some(p.imgStamp)) }
 +            job = nil; downloader = nil
 +            got.insert(p.file)
-+            message = "\(p.title) 받기 끝. 지금 S2Arm 이 가져오는 중이라, 잠시 뒤 게임 목록에 나타나요."
++            message = programOnly
++                ? "\(p.title) 업데이트 받기 끝 (.s2arm). S2Arm 이 가져오면 바로 적용돼요."
++                : "\(p.title) 받기 끝. 지금 S2Arm 이 가져오는 중이라, 잠시 뒤 게임 목록에 나타나요."
 +        } catch {
 +            job = nil; downloader = nil
 +            if (error as? URLError)?.code == .cancelled {
@@ -1554,7 +1623,7 @@ index 0000000..bf04907
 +                        Text(m).font(.callout)
 +                    }
 +                } footer: {
-+                    Text("PC 런처에서 아이패드를 고르지 않고 내보낸 .s2arm 과 .img 를 NAS 의 ios/games 폴더에 두면 여기에 보여요. 받는 동안에는 이 화면을 켜 두세요.")
++                    Text("PC 런처에서 아이패드를 고르지 않고 내보낸 .s2arm 과 .img 를 NAS 의 ios/games 폴더에 두면 여기에 보여요. PC 에서 업데이트하고 다시 올리면 \"업데이트\" 가 떠요 (보통 .s2arm 만 받으면 돼요). 받는 동안에는 이 화면을 켜 두세요.")
 +                }
 +                switch model.phase {
 +                case .loading:
@@ -1594,9 +1663,7 @@ index 0000000..bf04907
 +                if model.job?.file == p.file {
 +                    Button("멈추기", role: .destructive) { model.stop() }.buttonStyle(.bordered)
 +                } else {
-+                    Button(model.got.contains(p.file) ? "다시 받기" : "받기") { model.get(p) }
-+                        .buttonStyle(.borderedProminent)
-+                        .disabled(model.job != nil || p.s2armSize == nil && p.imgSize == nil)
++                    actions(p).disabled(model.job != nil || p.s2armSize == nil && p.imgSize == nil)
 +                }
 +            }
 +            if let j = model.job, j.file == p.file {
@@ -1607,13 +1674,39 @@ index 0000000..bf04907
 +        .padding(.vertical, 4)
 +    }
 +
++    /// 상태에 맞는 단추: 없음 → 받기, .s2arm 만 바뀜 → 업데이트(.s2arm), .img 도 바뀜 → 전체 업데이트, 최신 → 메뉴(다시 받기)
++    @ViewBuilder func actions(_ p: NasGamePack) -> some View {
++        switch model.state(p) {
++        case .notHere:
++            Button("받기") { model.get(p) }.buttonStyle(.borderedProminent)
++        case .programUpdate where p.s2armSize != nil:
++            Menu {
++                Button("업데이트 (.s2arm \(NasGames.size(p.s2armSize ?? 0)))") { model.get(p, programOnly: true) }
++                Button("전체 다시 받기 (\(NasGames.size(p.total)))") { model.get(p) }
++            } label: { Text("업데이트") } primaryAction: { model.get(p, programOnly: true) }
++            .buttonStyle(.borderedProminent)
++        case .programUpdate, .fullUpdate:
++            Button("업데이트") { model.get(p) }.buttonStyle(.borderedProminent)
++        case .upToDate:
++            Menu {
++                Button(".s2arm 만 다시 받기") { model.get(p, programOnly: true) }
++                Button("전체 다시 받기 (\(NasGames.size(p.total)))") { model.get(p) }
++            } label: { Text("최신") }
++            .buttonStyle(.bordered)
++        }
++    }
++
 +    func detail(_ p: NasGamePack) -> String {
 +        var parts: [String] = []
 +        parts.append("전체 \(NasGames.size(p.total))")
 +        if p.s2armSize == nil { parts.append(".s2arm 없음") }
 +        if p.imgSize == nil { parts.append(".img 없음") }
-+        if let id = p.gameID, model.installed.contains(id.uppercased()) { parts.append("이 기기에 있음") }
-+        if model.got.contains(p.file) { parts.append("받음") }
++        switch model.state(p) {
++        case .notHere: break
++        case .upToDate: parts.append("이 기기에 있음 · 최신")
++        case .programUpdate: parts.append(p.s2armSize == nil ? "이 기기에 있음" : "프로그램 업데이트 \(NasGames.size(p.s2armSize ?? 0)) (누르면 .s2arm 만)")
++        case .fullUpdate: parts.append("게임 자료까지 바뀜: 전체 업데이트")
++        }
 +        return parts.joined(separator: " · ")
 +    }
 +}
