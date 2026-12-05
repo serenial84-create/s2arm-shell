@@ -1357,7 +1357,7 @@ index f501bb8..5083a41 100644
  #endif
 diff --git a/shell/Sources/S2ArmShellHost/NasGames.swift b/shell/Sources/S2ArmShellHost/NasGames.swift
 new file mode 100644
-index 0000000..b7a047d
+index 0000000..0b23af4
 --- /dev/null
 +++ b/shell/Sources/S2ArmShellHost/NasGames.swift
 @@ -0,0 +1,350 @@
@@ -1416,7 +1416,7 @@ index 0000000..b7a047d
 +
 +    /// 이 기기가 NAS 에서 마지막으로 받은 표시 (파일 이름 앞부분 → .s2arm / .img 표시). 이 앱 설정에 둠
 +    struct Record: Codable, Equatable { var s2arm: String?; var img: String? }
-+    static let recordsKey = "S2ANas.gameRecords"
++    nonisolated static let recordsKey = "S2ANas.gameRecords"
 +    nonisolated static func loadRecords() -> [String: Record] {
 +        guard let d = UserDefaults.standard.data(forKey: recordsKey) else { return [:] }
 +        return (try? JSONDecoder().decode([String: Record].self, from: d)) ?? [:]
