@@ -48,10 +48,10 @@ index 02698a1..0d84bc6 100644
  }
 diff --git a/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift b/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift
 new file mode 100644
-index 0000000..8504bc7
+index 0000000..33e5c73
 --- /dev/null
 +++ b/launchers/shared/SaveSync/Sources/SaveSync/NasSaveSync.swift
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,736 @@
 +// NAS (WebDAV) 세이브 동기화: SwitchDuo(안드로이드 nx2android_yyg) 와 같은 형식으로 주고받음 (개인용 패치, serenial84-create/s2arm-shell).
 +//   NAS: <주소>/saves/<계정>/<게임 이름>/<yyyyMMdd-HHmmss>-auto-<기기>/<게임 세이브 파일 그대로>  (기기 세이브는 같은 이름 + ".device")
 +//   규칙은 SwitchDuo NasSync.sync 와 같음: 이름 앞 날짜-시간이 가장 늦은 폴더가 "NAS 최신". 올릴 때는 .<이름>.part 로 올린 뒤 MOVE.
@@ -221,7 +221,7 @@ index 0000000..8504bc7
 +        func clean(_ s: String) -> String { var t = s; while t.hasSuffix("/") { t.removeLast() }; return t }
 +        let selfPath = clean(base.path)
 +        var out: [String: Bool] = [:]
-+        for (href, isDir) in p.items {
++        for (href, isDir, _) in p.items {
 +            let h = href.trimmingCharacters(in: .whitespacesAndNewlines)
 +            guard let u = URL(string: h, relativeTo: base) ?? URL(string: h.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? h, relativeTo: base) else { continue }
 +            let s = clean(u.absoluteURL.path)
@@ -230,6 +230,42 @@ index 0000000..8504bc7
 +            out[name] = isDir
 +        }
 +        return out
++    }
++
++    static let propfindSizes = Data(#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"#.utf8)
++
++    /// 폴더 안 항목과 크기 (게임 받기 목록용). 폴더가 없으면 nil
++    public func listEntries(_ path: [String]) async throws -> [NasEntry]? {
++        let u = try url(path, dir: true)
++        let (code, body) = try await request("PROPFIND", u, headers: ["Depth": "1", "Content-Type": "application/xml"], body: Self.propfindSizes)
++        if code == 404 { return nil }
++        guard code == 207 else { throw NasError(Self.why(code)) }
++        return Self.parseEntries(body, base: u)
++    }
++    static func parseEntries(_ body: Data, base: URL) -> [NasEntry] {
++        let p = MultiStatusParser()
++        let x = XMLParser(data: body); x.shouldProcessNamespaces = true; x.delegate = p; _ = x.parse()
++        func clean(_ s: String) -> String { var t = s; while t.hasSuffix("/") { t.removeLast() }; return t }
++        let selfPath = clean(base.path)
++        var out: [NasEntry] = []
++        for (href, isDir, size) in p.items {
++            let h = href.trimmingCharacters(in: .whitespacesAndNewlines)
++            guard let u = URL(string: h, relativeTo: base) ?? URL(string: h.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? h, relativeTo: base) else { continue }
++            let s = clean(u.absoluteURL.path)
++            if s == selfPath || s.isEmpty { continue }
++            guard let name = s.split(separator: "/").last.map(String.init), !name.isEmpty else { continue }
++            out.append(NasEntry(name: name, isDir: isDir, size: size ?? 0))
++        }
++        return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
++    }
++    /// 큰 파일 받기용 요청 (인증 포함). 받기는 부르는 쪽이 URLSession 으로
++    public func downloadRequest(_ path: [String]) throws -> URLRequest {
++        var r = URLRequest(url: try url(path))
++        r.httpMethod = "GET"
++        if !config.user.isEmpty {
++            r.setValue("Basic " + Data("\(config.user):\(config.pass)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
++        }
++        return r
 +    }
 +
 +    public func get(_ path: [String]) async throws -> Data? {
@@ -257,26 +293,35 @@ index 0000000..8504bc7
 +    }
 +}
 +
-+/// <response><href>…</href> … <resourcetype><collection/></resourcetype></response> 만 읽음
++public struct NasEntry: Sendable, Equatable {
++    public let name: String
++    public let isDir: Bool
++    public let size: Int64
++    public init(name: String, isDir: Bool, size: Int64) { self.name = name; self.isDir = isDir; self.size = size }
++}
++
++/// <response><href>…</href> … <resourcetype><collection/></resourcetype> <getcontentlength>…</getcontentlength></response> 만 읽음
 +final class MultiStatusParser: NSObject, XMLParserDelegate {
-+    var items: [(String, Bool)] = []
-+    private var inResponse = false, inHref = false, isDir = false
-+    private var href = ""
++    var items: [(String, Bool, Int64?)] = []
++    private var inResponse = false, inHref = false, isDir = false, inLength = false
++    private var href = "", length = ""
 +    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
 +        let local = name.split(separator: ":").last.map(String.init) ?? name
 +        switch local {
-+        case "response": inResponse = true; isDir = false; href = ""
++        case "response": inResponse = true; isDir = false; href = ""; length = ""
 +        case "href" where inResponse: inHref = true
++        case "getcontentlength" where inResponse: inLength = true
 +        case "collection" where inResponse: isDir = true
 +        default: break
 +        }
 +    }
-+    func parser(_ parser: XMLParser, foundCharacters string: String) { if inHref { href += string } }
++    func parser(_ parser: XMLParser, foundCharacters string: String) { if inHref { href += string }; if inLength { length += string } }
 +    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
 +        let local = name.split(separator: ":").last.map(String.init) ?? name
 +        switch local {
 +        case "href": inHref = false
-+        case "response": if inResponse && !href.isEmpty { items.append((href, isDir)) }; inResponse = false
++        case "getcontentlength": inLength = false
++        case "response": if inResponse && !href.isEmpty { items.append((href, isDir, Int64(length.trimmingCharacters(in: .whitespacesAndNewlines)))) }; inResponse = false
 +        default: break
 +        }
 +    }
@@ -710,12 +755,45 @@ index 0000000..8504bc7
 +    if let device { files += device.files.map { SaveFile(path: "d/" + $0.key, sha256: sha256Hex($0.value)) } }
 +    return saveContentID(files)
 +}
++
++// MARK: - NAS 게임 선반 (ios/games/<이름>.s2arm + <이름>.img, 개인용 패치)
++
++/// NAS 의 한 게임: PC 런처 "폴더로 내보내기" 두 파일. index.json (PC 스크립트가 씀) 이 있으면 게임 번호와 보기 이름을 붙임
++public struct NasGamePack: Sendable, Identifiable, Equatable {
++    public let file: String          // 파일 이름 앞부분 (확장자 뺌)
++    public let gameID: String?       // 게임 번호 (index.json 에 있을 때)
++    public var id: String { file }
++    public let title: String         // 보여 줄 이름
++    public let s2armSize: Int64?
++    public let imgSize: Int64?
++    public var total: Int64 { (s2armSize ?? 0) + (imgSize ?? 0) }
++}
++
++public enum NasGameShelf {
++    public static let folder = ["ios", "games"]
++
++    public static func packs(_ entries: [NasEntry], index: Data?) -> [NasGamePack] {
++        struct Row: Decodable { let file: String; let id: String?; let name: String? }
++        struct Index: Decodable { let games: [Row] }
++        var meta: [String: Row] = [:]
++        if let index, let i = try? JSONDecoder().decode(Index.self, from: index) { for r in i.games { meta[r.file] = r } }
++        var s2arm: [String: Int64] = [:], img: [String: Int64] = [:]
++        for e in entries where !e.isDir && !e.name.hasPrefix(".") {
++            let lower = e.name.lowercased()
++            if lower.hasSuffix(".s2arm") { s2arm[String(e.name.dropLast(6))] = e.size }
++            else if lower.hasSuffix(".img") { img[String(e.name.dropLast(4))] = e.size }
++        }
++        return Set(s2arm.keys).union(img.keys)
++            .map { f in NasGamePack(file: f, gameID: meta[f]?.id, title: meta[f]?.name ?? f, s2armSize: s2arm[f], imgSize: img[f]) }
++            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
++    }
++}
 diff --git a/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
 new file mode 100644
-index 0000000..903c663
+index 0000000..7d43f47
 --- /dev/null
 +++ b/launchers/shared/SaveSync/Tests/SaveSyncTests/NasSaveSyncTests.swift
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,368 @@
 +// NAS (WebDAV, SwitchDuo 형식) 세이브 동기화 단위 테스트: 메모리 NAS + 가짜 존재 작업
 +import Foundation
 +import Testing
@@ -913,6 +991,32 @@ index 0000000..903c663
 +    """
 +    let base = URL(string: "https://nas.example:5006/gamedata/saves/oristail/Hades%20II/")!
 +    #expect(WebDAVClient.parseList(Data(xml.utf8), base: base) == ["20261204-211857-auto-iPad": true, "note.txt": false])
++}
++
++@Test func parsesSizesAndGroupsGamePacks() {
++    let xml = """
++    <?xml version="1.0" encoding="utf-8"?>
++    <D:multistatus xmlns:D="DAV:">
++    <D:response><D:href>/gamedata/ios/games/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
++    <D:response><D:href>/gamedata/ios/games/Hollow%20Knight%20Silksong.img</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>6786000000</D:getcontentlength></D:prop></D:propstat></D:response>
++    <D:response><D:href>/gamedata/ios/games/Hollow%20Knight%20Silksong.s2arm</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>52000000</D:getcontentlength></D:prop></D:propstat></D:response>
++    <D:response><D:href>/gamedata/ios/games/Hades%20II.s2arm</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>1000</D:getcontentlength></D:prop></D:propstat></D:response>
++    <D:response><D:href>/gamedata/ios/games/index.json</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>10</D:getcontentlength></D:prop></D:propstat></D:response>
++    <D:response><D:href>/gamedata/ios/games/.Hades%20II.img.part</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength></D:prop></D:propstat></D:response>
++    <D:response><D:href>/gamedata/ios/games/old/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
++    </D:multistatus>
++    """
++    let base = URL(string: "https://nas.example:5006/gamedata/ios/games/")!
++    let entries = WebDAVClient.parseEntries(Data(xml.utf8), base: base)
++    #expect(entries.first { $0.name == "Hollow Knight Silksong.img" }?.size == 6_786_000_000)
++    #expect(entries.first { $0.name == "old" }?.isDir == true)
++    let index = Data(#"{"schema":1,"games":[{"file":"Hollow Knight Silksong","id":"010013C00E930000","name":"Hollow Knight: Silksong"}]}"#.utf8)
++    let packs = NasGameShelf.packs(entries, index: index)
++    #expect(packs.map(\.file) == ["Hades II", "Hollow Knight Silksong"])
++    let silk = packs[1]
++    #expect(silk.gameID == "010013C00E930000" && silk.title == "Hollow Knight: Silksong")
++    #expect(silk.s2armSize == 52_000_000 && silk.imgSize == 6_786_000_000 && silk.total == 6_838_000_000)
++    #expect(packs[0].gameID == nil && packs[0].title == "Hades II" && packs[0].imgSize == nil)
 +}
 +
 +// MARK: - ZIP
@@ -1212,6 +1316,308 @@ index f501bb8..5083a41 100644
 +    return 1
 +}
  #endif
+diff --git a/shell/Sources/S2ArmShellHost/NasGames.swift b/shell/Sources/S2ArmShellHost/NasGames.swift
+new file mode 100644
+index 0000000..bf04907
+--- /dev/null
++++ b/shell/Sources/S2ArmShellHost/NasGames.swift
+@@ -0,0 +1,296 @@
++// NAS 에서 게임 받기 (개인용 패치, serenial84-create/s2arm-shell).
++//   PC 런처 "폴더로 내보내기" 결과물(<이름>.s2arm + <이름>.img)을 NAS 의 <주소>/ios/games/ 에 모아 두면, 여기서 골라 받는다.
++//   받은 파일은 Documents/Import Here 로 옮기기만 한다: 그 폴더는 앱이 지켜보고 있다가 .s2arm 먼저, .img 다음으로 가져간다
++//   (ios/app.m import_watch_start → pack_apply.c s2a_img_scan). 주소·계정은 NAS 세이브 설정과 같은 것을 쓴다.
++import Foundation
++import SaveSync
++#if canImport(UIKit) && !os(tvOS)
++import SwiftUI
++import UIKit
++
++enum NasGames {
++    /// 설정 → NAS 세이브 → "NAS 에서 게임 받기"
++    @MainActor static func present(installed: Set<String>) {
++        guard let top = topController() else { return }
++        let model = NasGamesModel(installed: installed)
++        let box = WeakBox()
++        let host = UIHostingController(rootView: NasGamesView(model: model, close: { box.vc?.dismiss(animated: true) }))
++        box.vc = host
++        host.isModalInPresentation = true   // 받는 중에 쓸어 내려 닫지 않게: 닫기 버튼으로만
++        host.modalPresentationStyle = .formSheet
++        top.present(host, animated: true)
++    }
++    @MainActor final class WeakBox { weak var vc: UIViewController? }
++
++    static func importDir() -> URL {
++        let docs = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents")
++        for name in ["Import Here", "放这里导入"] {
++            let u = docs.appendingPathComponent(name)
++            if FileManager.default.fileExists(atPath: u.path) { return u }
++        }
++        let u = docs.appendingPathComponent("Import Here")
++        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
++        return u
++    }
++
++    static func size(_ n: Int64) -> String {
++        n >= 1_000_000_000 ? String(format: "%.1f GB", Double(n) / 1e9) : String(format: "%.0f MB", Double(n) / 1e6)
++    }
++}
++
++@MainActor final class NasGamesModel: ObservableObject {
++    enum Phase: Equatable { case loading, failed(String), ready }
++    struct Job: Equatable { var file: String; var step: String; var done: Int64; var total: Int64 }
++
++    @Published var phase: Phase = .loading
++    @Published var packs: [NasGamePack] = []
++    @Published var job: Job?
++    @Published var message: String?
++    @Published var free: Int64 = 0
++    @Published var got: Set<String> = []   // 이번에 받은 것
++    let installed: Set<String>
++    private var downloader: NasDownloader?
++    private var resumeData: [String: Data] = [:]   // 파일 이름 → 이어 받기 정보 (앱이 켜져 있는 동안만)
++
++    init(installed: Set<String>) { self.installed = installed }
++
++    func refreshFree() {
++        let home = URL(fileURLWithPath: NSHomeDirectory())
++        free = (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
++    }
++
++    func load() async {
++        refreshFree()
++        guard let c = NasSettings.config else { phase = .failed("설정 → NAS 세이브에서 NAS 주소와 계정을 먼저 넣어 주세요."); return }
++        phase = .loading
++        let dav = WebDAVClient(config: c)
++        do {
++            guard let entries = try await dav.listEntries(NasGameShelf.folder) else {
++                phase = .failed("NAS 에 ios/games 폴더가 없어요. PC 에서 게임을 먼저 올려 주세요."); return
++            }
++            let index = (try? await dav.get(NasGameShelf.folder + ["index.json"])) ?? nil
++            packs = NasGameShelf.packs(entries, index: index)
++            phase = .ready
++        } catch {
++            phase = .failed(error.localizedDescription)
++        }
++    }
++
++    func get(_ p: NasGamePack) {
++        guard job == nil, let c = NasSettings.config else { return }
++        refreshFree()
++        if free > 0 && free < p.total + 1_000_000_000 {   // 여유 1GB (이어 받기 때도 전체로 봄)
++            message = "공간이 모자라요. \(NasGames.size(p.total))를 받아야 하는데 남은 공간은 \(NasGames.size(free))예요."
++            return
++        }
++        message = nil
++        Task { await run(p, c) }
++    }
++
++    func stop() { downloader?.cancel() }
++
++    private func run(_ p: NasGamePack, _ c: NasConfig) async {
++        let dav = WebDAVClient(config: c)
++        let dir = NasGames.importDir()
++        UIApplication.shared.isIdleTimerDisabled = true   // 받는 동안 화면이 꺼지지 않게
++        let bg = UIApplication.shared.beginBackgroundTask(withName: "NAS 게임 받기", expirationHandler: nil)
++        defer {
++            UIApplication.shared.isIdleTimerDisabled = false
++            UIApplication.shared.endBackgroundTask(bg)
++        }
++        var files: [(String, Int64)] = []
++        if let s = p.s2armSize { files.append((p.file + ".s2arm", s)) }   // 프로그램 먼저 (작음)
++        if let s = p.imgSize { files.append((p.file + ".img", s)) }
++        do {
++            for (i, (name, size)) in files.enumerated() {
++                let dest = dir.appendingPathComponent(name)
++                job = Job(file: p.file, step: "\(i + 1)/\(files.count) \(name)", done: 0, total: size)
++                let d = NasDownloader { [weak self] done, total in
++                    Task { @MainActor in
++                        guard let self, self.job?.file == p.file else { return }
++                        self.job?.done = done
++                        if total > 0 { self.job?.total = total }
++                    }
++                }
++                downloader = d
++                defer { d.close() }
++                let tmp: URL
++                do {
++                    tmp = try await d.run(try dav.downloadRequest(NasGameShelf.folder + [name]), resume: resumeData[name])
++                    resumeData[name] = nil
++                } catch {
++                    if let r = d.resumeData { resumeData[name] = r }
++                    throw error
++                }
++                try? FileManager.default.removeItem(at: dest)
++                try FileManager.default.moveItem(at: tmp, to: dest)   // Import Here 로: 앱이 알아서 가져감
++                NSLog("S2Arm NAS 게임 받기：%@ (%lld 바이트) → %@", name, size, dest.path)
++            }
++            job = nil; downloader = nil
++            got.insert(p.file)
++            message = "\(p.title) 받기 끝. 지금 S2Arm 이 가져오는 중이라, 잠시 뒤 게임 목록에 나타나요."
++        } catch {
++            job = nil; downloader = nil
++            if (error as? URLError)?.code == .cancelled {
++                message = "받기를 멈췄어요. 다시 누르면 이어서 받아요."
++            } else {
++                message = "받지 못했어요: \(error.localizedDescription)" + (resumeData.isEmpty ? "" : " 다시 누르면 이어서 받아요.")
++            }
++            NSLog("S2Arm NAS 게임 받기：%@ 실패 %@", p.file, String(describing: error))
++        }
++        refreshFree()
++    }
++}
++
++/// 큰 파일 하나 받기 (진행률, 이어 받기 정보)
++final class NasDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
++    private let lock = NSLock()
++    private var session: URLSession!
++    private var task: URLSessionDownloadTask?
++    private var cont: CheckedContinuation<URL, Error>?
++    private var lastReport: Int64 = 0
++    private(set) var resumeData: Data?
++    private let progress: @Sendable (Int64, Int64) -> Void
++
++    init(progress: @escaping @Sendable (Int64, Int64) -> Void) {
++        self.progress = progress
++        super.init()
++        let c = URLSessionConfiguration.default
++        c.timeoutIntervalForRequest = 60
++        c.timeoutIntervalForResource = 12 * 60 * 60
++        c.requestCachePolicy = .reloadIgnoringLocalCacheData
++        c.urlCache = nil
++        session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
++    }
++
++    func run(_ request: URLRequest, resume: Data?) async throws -> URL {
++        try await withCheckedThrowingContinuation { (c: CheckedContinuation<URL, Error>) in
++            lock.withLock { cont = c }
++            let t = resume.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
++            lock.withLock { task = t }
++            t.resume()
++        }
++    }
++
++    func cancel() {
++        let t = lock.withLock { task }
++        t?.cancel(byProducingResumeData: { [weak self] data in
++            guard let self, let data else { return }
++            self.lock.withLock { self.resumeData = data }
++        })
++    }
++
++    func close() { session.finishTasksAndInvalidate() }
++
++    private func finish(_ r: Result<URL, Error>) {
++        let c = lock.withLock { () -> CheckedContinuation<URL, Error>? in let c = cont; cont = nil; return c }
++        c?.resume(with: r)
++    }
++
++    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
++                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
++        let report = lock.withLock { () -> Bool in
++            guard totalBytesWritten - lastReport >= 4 << 20 || totalBytesWritten == totalBytesExpectedToWrite else { return false }
++            lastReport = totalBytesWritten; return true
++        }
++        if report { progress(totalBytesWritten, totalBytesExpectedToWrite) }
++    }
++
++    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
++        let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
++        guard code == 200 || code == 206 else {
++            finish(.failure(NasError("NAS 응답 \(code) (\(downloadTask.originalRequest?.url?.lastPathComponent ?? ""))")))
++            return
++        }
++        // location 은 이 함수가 끝나면 지워짐: 같은 디스크의 임시 폴더로 옮겨 둠 (이름만 바뀌어서 빠름)
++        let keep = FileManager.default.temporaryDirectory.appendingPathComponent("nas-get-" + UUID().uuidString)
++        do { try FileManager.default.moveItem(at: location, to: keep); finish(.success(keep)) }
++        catch { finish(.failure(error)) }
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
++        guard let error else { return }   // 성공은 didFinishDownloadingTo 에서 끝냄
++        if let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
++            lock.withLock { resumeData = data }
++        }
++        finish(.failure(error))
++    }
++}
++
++struct NasGamesView: View {
++    @ObservedObject var model: NasGamesModel
++    let close: () -> Void
++
++    var body: some View {
++        NavigationStack {
++            List {
++                Section {
++                    Label("이 기기 남은 공간 \(NasGames.size(model.free))", systemImage: "internaldrive")
++                    if let m = model.message {
++                        Text(m).font(.callout)
++                    }
++                } footer: {
++                    Text("PC 런처에서 아이패드를 고르지 않고 내보낸 .s2arm 과 .img 를 NAS 의 ios/games 폴더에 두면 여기에 보여요. 받는 동안에는 이 화면을 켜 두세요.")
++                }
++                switch model.phase {
++                case .loading:
++                    Section { HStack { ProgressView(); Text("NAS 목록을 읽는 중…").padding(.leading, 8) } }
++                case .failed(let why):
++                    Section { Text(why).foregroundStyle(.red) }
++                case .ready:
++                    Section("NAS 의 게임 (\(model.packs.count))") {
++                        if model.packs.isEmpty { Text("아직 올라간 게임이 없어요.").foregroundStyle(.secondary) }
++                        ForEach(model.packs) { p in row(p) }
++                    }
++                }
++            }
++            .navigationTitle("NAS 에서 게임 받기")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) {
++                    Button("닫기") { close() }.disabled(model.job != nil)
++                }
++                ToolbarItem(placement: .primaryAction) {
++                    Button { Task { await model.load() } } label: { Image(systemName: "arrow.clockwise") }
++                        .disabled(model.job != nil)
++                }
++            }
++            .task { await model.load() }
++        }
++    }
++
++    @ViewBuilder func row(_ p: NasGamePack) -> some View {
++        VStack(alignment: .leading, spacing: 6) {
++            HStack {
++                VStack(alignment: .leading, spacing: 3) {
++                    Text(p.title).font(.headline)
++                    Text(detail(p)).font(.caption).foregroundStyle(.secondary)
++                }
++                Spacer()
++                if model.job?.file == p.file {
++                    Button("멈추기", role: .destructive) { model.stop() }.buttonStyle(.bordered)
++                } else {
++                    Button(model.got.contains(p.file) ? "다시 받기" : "받기") { model.get(p) }
++                        .buttonStyle(.borderedProminent)
++                        .disabled(model.job != nil || p.s2armSize == nil && p.imgSize == nil)
++                }
++            }
++            if let j = model.job, j.file == p.file {
++                ProgressView(value: Double(j.done), total: Double(max(j.total, 1)))
++                Text("\(j.step) · \(NasGames.size(j.done)) / \(NasGames.size(j.total))").font(.caption2).foregroundStyle(.secondary)
++            }
++        }
++        .padding(.vertical, 4)
++    }
++
++    func detail(_ p: NasGamePack) -> String {
++        var parts: [String] = []
++        parts.append("전체 \(NasGames.size(p.total))")
++        if p.s2armSize == nil { parts.append(".s2arm 없음") }
++        if p.imgSize == nil { parts.append(".img 없음") }
++        if let id = p.gameID, model.installed.contains(id.uppercased()) { parts.append("이 기기에 있음") }
++        if model.got.contains(p.file) { parts.append("받음") }
++        return parts.joined(separator: " · ")
++    }
++}
++#endif
 diff --git a/shell/Sources/S2ArmShellHost/NasSaves.swift b/shell/Sources/S2ArmShellHost/NasSaves.swift
 new file mode 100644
 index 0000000..518ddd4
@@ -1350,10 +1756,10 @@ index 0000000..518ddd4
 +    #endif
 +}
 diff --git a/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift b/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
-index 9df06fd..6180ab3 100644
+index 9df06fd..a208cb4 100644
 --- a/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
 +++ b/shell/Sources/S2ArmShellHost/S2ArmShellHostModel.swift
-@@ -491,7 +491,11 @@ public final class S2ArmShellHostModel {
+@@ -491,7 +491,12 @@ public final class S2ArmShellHostModel {
                       onManageSaves: { [weak self] id in self?.manageSaves(id) })
          actions.onReorderGames = { [weak self] sources, before in self?.reorderGames(sources, before: before) ?? false }
          actions.onReportProblem = { s2a_shell_report_problem() }
@@ -1362,42 +1768,46 @@ index 9df06fd..6180ab3 100644
 +        #if canImport(UIKit) && !os(tvOS)
 +        actions.onConfigureNas = { NasSettings.present() }   // 개인용 패치: NAS 세이브 (WebDAV)
 +        actions.nasStatus = { NasSettings.statusText }
++        actions.onNasGames = { [weak self] in NasGames.present(installed: Set((self?.games ?? []).map { $0.id.uppercased() })) }
 +        #endif   // 设置 →「存储」（#1606）：只读总览
          #if !os(tvOS)
          actions.signingCertStatus = { String(cString: s2a_shell_cert_status()) }   // 签名证书（0.6.0，宿主 ios/cert_import.m）：手机上自己签导入的游戏用哪张
          actions.onImportSigningCert = { s2a_shell_cert_p12() }
 diff --git a/shell/Sources/ShellUI/LibraryView.swift b/shell/Sources/ShellUI/LibraryView.swift
-index 2ab40c0..9562226 100644
+index 2ab40c0..83c4d51 100644
 --- a/shell/Sources/ShellUI/LibraryView.swift
 +++ b/shell/Sources/ShellUI/LibraryView.swift
-@@ -537,6 +537,8 @@ public struct LibraryView: View {
+@@ -537,6 +537,9 @@ public struct LibraryView: View {
          a.onUseShellCloud = o.onUseShellCloud.map { act in { if !echo() { act($0) } } }
          a.onClearShellData = o.onClearShellData.map { act in { if !echo() { act() } } }
          a.onClearShellCloud = o.onClearShellCloud.map { act in { if !echo() { act() } } }
 +        a.onConfigureNas = o.onConfigureNas.map { act in { if !echo() { act() } } }
 +        a.nasStatus = o.nasStatus
++        a.onNasGames = o.onNasGames.map { act in { if !echo() { act() } } }
          a.onAddGameSource = o.onAddGameSource.map { act in { if !echo() { act() } } }
          a.onRemoveGameSource = o.onRemoveGameSource.map { act in { if !echo() { act($0) } } }
          a.onReportProblem = o.onReportProblem.map { act in { if !echo() { act() } } }
 diff --git a/shell/Sources/ShellUI/ShellInputs.swift b/shell/Sources/ShellUI/ShellInputs.swift
-index eaafc75..793db51 100644
+index eaafc75..9b67719 100644
 --- a/shell/Sources/ShellUI/ShellInputs.swift
 +++ b/shell/Sources/ShellUI/ShellInputs.swift
-@@ -332,6 +332,9 @@ public struct ShellActions {
+@@ -332,6 +332,11 @@ public struct ShellActions {
      public var onUseShellCloud: ((String) -> Void)?
      public var onClearShellData: (() -> Void)?
      public var onClearShellCloud: (() -> Void)?
 +    /// 개인용 패치: 설정 → "NAS 세이브 (WebDAV)" 의 설정… 버튼, 그리고 지금 상태 한 줄 (꺼짐 = nil). onConfigureNas 가 nil 이면 그룹을 안 보임
 +    public var onConfigureNas: (() -> Void)? = nil
 +    public var nasStatus: (() -> String?)? = nil
++    /// 개인용 패치: NAS 의 ios/games 에서 게임(.s2arm + .img) 받기 화면 열기
++    public var onNasGames: (() -> Void)? = nil
      /// S2Arm: settings → "Game sources": folders, such as one on an external drive, whose exported games are read in place.
      /// Adding opens the folder picker; removing takes that folder's games off this device (the files in it stay). Nil hides the group.
      public var onAddGameSource: (() -> Void)? = nil
 diff --git a/shell/Sources/ShellUI/ShellSettingsView.swift b/shell/Sources/ShellUI/ShellSettingsView.swift
-index 17c1845..6ad51af 100644
+index 17c1845..f8b54ec 100644
 --- a/shell/Sources/ShellUI/ShellSettingsView.swift
 +++ b/shell/Sources/ShellUI/ShellSettingsView.swift
-@@ -188,6 +188,19 @@ struct ShellSettingsView: View {
+@@ -188,6 +188,27 @@ struct ShellSettingsView: View {
                                  }
                              }
                          }
@@ -1411,6 +1821,14 @@ index 17c1845..6ad51af 100644
 +                                    Button(status == nil ? "설정…" : "바꾸기…") { configureNas() }
 +                                        .buttonStyle(ShellButtonStyle(fills: true)).accessibilityIdentifier("shellSettings.nas")
 +                                        .shellTarget("shs.nas") { configureNas() }
++                                }
++                                if status != nil, let nasGames = actions.onNasGames {
++                                    SourceRow(symbol: "arrow.down.circle", title: "NAS 에서 게임 받기",
++                                              note: "PC 에서 NAS 의 ios/games 폴더에 올려 둔 게임(.s2arm + .img)을 골라 이 기기로 받아요.") {
++                                        Button("열기…") { nasGames() }
++                                            .buttonStyle(ShellButtonStyle(fills: true)).accessibilityIdentifier("shellSettings.nasGames")
++                                            .shellTarget("shs.nasGames") { nasGames() }
++                                    }
 +                                }
 +                            }
 +                        }
