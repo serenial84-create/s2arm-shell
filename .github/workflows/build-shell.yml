@@ -7,7 +7,7 @@ on:
     inputs:
       ref:
         description: 업스트림 태그 또는 커밋
-        default: v0.7.1
+        default: v0.7.2
       expect_shell_id:
         description: 원본 셸의 shellId (패치 없을 때 같아야 함, 비우면 비교 안 함)
         default: ""
