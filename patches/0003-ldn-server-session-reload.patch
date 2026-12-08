@@ -1,0 +1,48 @@
+diff --git a/services/S2A.Services/Exports.cs b/services/S2A.Services/Exports.cs
+index 950c951c8..e4e9c0c69 100644
+--- a/services/S2A.Services/Exports.cs
++++ b/services/S2A.Services/Exports.cs
+@@ -231,6 +231,8 @@ namespace S2A.Services
+         private static int _unhandledHooked;
+         private static void InitializeCore(HostConfiguration configuration, bool session, Action<Exception> sessionFailure = null)
+         {
++            Host.RefreshLdnServer();   // personal patch: the relay setting is written at game start, after a prewarm may have read it
++
+             // 未接住的托管异常完整落一行（11-21 D-B2Q6：哈迪斯托管堆顶满后崩，运行时只写出「Unhandled exception.」半行，异常类型和栈被并发的心跳日志冲掉）：
+             //   运行时自己写 stderr 前先经 Red 一次写出整段（类型、消息、栈），进诊断。只挂一次
+             if (Interlocked.Exchange(ref _unhandledHooked, 1) == 0)
+diff --git a/services/S2A.Services/Host.cs b/services/S2A.Services/Host.cs
+index 421bbec39..bfdf83ea5 100644
+--- a/services/S2A.Services/Host.cs
++++ b/services/S2A.Services/Host.cs
+@@ -82,12 +82,29 @@ namespace S2A.Services
+         {
+             LegacyDocked = new(() => Environment.GetEnvironmentVariable("S2A_DOCKED") == "1");
+             LegacyLanguage = new(PickLanguage);
++            // Personal patch: the iOS "Local wireless: Manual" setting is written to S2A_LDN_SERVER when the
++            // game starts (host_run → s2a_ios_load_graphics_settings), after this class may already have been
++            // initialized (prewarm), so LdnServer must be read again here. A "lan" written by the platform
++            // discovery of an earlier session does not turn a later session into a development session.
++            RefreshLdnServer();
++        }
++
++        internal static void RefreshLdnServer()
++        {
++            string ldn = ReadLdnServer();
++            if (ldn != "lan" || LdnServer == "lan") LdnServer = ldn;
++        }
++
++        private static string ReadLdnServer()
++        {
++            string v = Environment.GetEnvironmentVariable("S2A_LDN_SERVER");
++            return string.IsNullOrEmpty(v) ? null : v;
+         }
+ 
+         // 本地无线联机中继地址（IP 或主机名，端口缺省 Ryujinx LanPlayPort 30456，单测改到临时端口：S2AHooks.LdnPort）：Mac 多开给 127.0.0.1，第一个起来的进程托管中继、其余连它；
+         //   S2A_LDN_RELAY=1 显式托管，=0 只当客户端；S2A_LDN_LISTEN 独立指定监听地址。
+         //   未指定服务器时保留按需平台发现；显式服务器跳过发现与选举。
+-        public static string LdnServer { get; } = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("S2A_LDN_SERVER")) ? null : Environment.GetEnvironmentVariable("S2A_LDN_SERVER");
++        public static string LdnServer { get; private set; } = ReadLdnServer();
+         // 局域网模式（同一 Wi-Fi 多台设备，ios/ldn_lan.m）：每台都在全部网卡上托管中继并用 Bonjour 发布，大家按同一规则选出同一台中继，
+         //   原生层经 S2A_LdnSetServer 随时改指，游戏下一次建房 / 加入（ldn:u OpenAccessPoint / OpenStation）用新地址。
+         //   进入方式两种：S2A_LDN_SERVER=lan 起局即开（开发 / 调试）；没给 S2A_LDN_SERVER 时游戏第一次初始化 ldn:u 自动开（OnLdnInitializing）——
