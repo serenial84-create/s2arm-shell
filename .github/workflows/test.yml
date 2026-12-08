@@ -6,7 +6,7 @@ on:
     inputs:
       ref:
         description: 업스트림 태그 또는 커밋
-        default: v0.7.2
+        default: v0.7.3
       xcode:
         description: Xcode 경로
         default: /Applications/Xcode_27.1.app
