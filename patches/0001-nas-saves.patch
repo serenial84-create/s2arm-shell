@@ -932,7 +932,7 @@ index 0000000..0d29328
 +                try d.write(to: url); return true
 +            },
 +            inspect: { _ in [] },
-+            restore: { url in
++            restore: { url, _ in
 +                let a = try SaveArchive(zip: try Data(contentsOf: url))
 +                // 서비스처럼 검사: manifest 의 파일 목록 / sha 가 payload 와 같고, /0/ 과 /1/ 이 같아야 함
 +                let files = a.manifest["files"] as! [[String: Any]]
