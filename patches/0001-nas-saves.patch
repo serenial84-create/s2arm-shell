@@ -662,7 +662,7 @@ index 0000000..9d8cb5d
 +    }
 +
 +    /// NAS 세이브로 이 기기 세이브를 바꿈 (이 기기 세이브를 틀로 묶음을 만들어 기존 복원 작업에 넘김)
-+    func take(_ r: Remote, local l: Local, scratch: URL) async throws {
++    func take(_ r: Remote, local l: Local, scratch: URL, chosen: Bool = false) async throws {
 +        var replace: [String: SaveTree] = [:]
 +        if let a = l.account, let t = r.account { replace[a.sid] = t }
 +        if let d = l.device, let t = r.device { replace[d.sid] = t }
@@ -670,7 +670,7 @@ index 0000000..9d8cb5d
 +        let file = scratch.appendingPathComponent("incoming.s2asave")
 +        try l.archive.replacing(replace, now: now()).write(to: file)
 +        try Task.checkCancellation()
-+        try await ports.restore(file)
++        try await ports.restore(file, chosen)
 +        store(NasBase(name: r.name, content: r.content))
 +    }
 +
@@ -727,7 +727,7 @@ index 0000000..9d8cb5d
 +            _ = try await upload(l, game: game, taken: names)
 +            return .keptLocal
 +        }
-+        try await take(r, local: l, scratch: scratch)
++        try await take(r, local: l, scratch: scratch, chosen: true)
 +        return .tookRemote(from: Self.label(r.name))
 +    }
 +
